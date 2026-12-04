@@ -316,6 +316,7 @@ struct D3DPlayer {
         IDXGIDevice* dd = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
         dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dd); dd->GetAdapter(&ad); ad->GetParent(__uuidof(IDXGIFactory2), (void**)&fac);
         DXGI_SWAP_CHAIN_DESC1 d{}; d.Width = cw; d.Height = ch; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
+        // Flip model. (Blt model was tried to rule out independent flip: 11-12% CPU vs 2.9%, so not an option.)
         d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2; d.Scaling = DXGI_SCALING_STRETCH;
         d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         hr = fac ? fac->CreateSwapChainForHwnd(dev, hwnd, &d, nullptr, nullptr, &sc) : E_FAIL;
@@ -358,7 +359,7 @@ struct D3DPlayer {
             ctx->CopySubresourceRegion(bb, 0, 0, 0, 0, tex, sub, &crop);
             HRESULT hr = sc->Present(1, 0);
             ready = true;
-            if (++frames <= 3 || frames % 300 == 0) Log(L"lock video: frame %lu at %lld ms presented (0x%08lx)", frames, pos / 10000, hr);
+            if (!frames++) Log(L"lock video: first frame presented (0x%08lx)", hr);
         }
         if (bb) bb->Release(); if (tex) tex->Release(); if (db) db->Release(); if (b) b->Release();
     }
@@ -857,7 +858,7 @@ static void LockShow(bool show) {
     gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(gL.pob));
 }
 
-enum { T_MINUTE = 10, T_INPUT = 11, T_DUMP = 12, T_FADE = 13, T_PROBE = 14, WM_APP_INPUT = WM_APP + 7 };
+enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, WM_APP_INPUT = WM_APP + 7 };
 
 // Cross-fades between the curtain (video + clock above everything) and the sign-in screen. The overlay window takes a
 // frozen copy of the current frame with the clock on it, so it can fade over LogonUI while the live video sits behind it.
@@ -874,32 +875,9 @@ static bool Snapshot(Dib& out) {
     }
     return true;
 }
-// Diagnostics: when does a new picture actually reach the video window after the lock? (hash of a DWM copy)
-static uint32_t FrameHash() {
-    static Dib* d = new Dib(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
-    if (!PrintWindow(gL.video, d->dc, 2)) return 0;
-    uint32_t hsh = 2166136261u; size_t n = size_t(d->w) * d->h;
-    for (size_t i = 0; i < n; i += 4099) hsh = (hsh ^ d->px[i]) * 16777619u;
-    return hsh;
-}
 static void StartFade(bool in) {
     gL.fading = true; gL.fadeIn = in; gL.fadeAt = GetTickCount();
     SetTimer(gL.video, T_FADE, 15, nullptr);
-}
-static void DumpWindows(const wchar_t* tag) {
-    typedef BOOL (WINAPI* PGetBand)(HWND, PDWORD);
-    static PGetBand gb = (PGetBand)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetWindowBand");
-    HDESK d = GetThreadDesktop(GetCurrentThreadId()); wchar_t dn[64] = L"?"; GetUserObjectInformationW(d, UOI_NAME, dn, sizeof dn, nullptr);
-    Log(L"--- windows (%ls) on desktop %ls, GetWindowBand %ls ---", tag, dn, gb ? L"available" : L"missing");
-    EnumWindows([](HWND h, LPARAM) -> BOOL {
-        if (!IsWindowVisible(h)) return TRUE;
-        wchar_t cls[80], ti[60]; GetClassNameW(h, cls, 80); GetWindowTextW(h, ti, 60);
-        RECT r; GetWindowRect(h, &r); DWORD pid = 0; GetWindowThreadProcessId(h, &pid); DWORD band = 0;
-        typedef BOOL (WINAPI* PGetBand)(HWND, PDWORD); static PGetBand gb = (PGetBand)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetWindowBand");
-        if (gb) gb(h, &band);
-        Log(L"  hwnd=%p cls=%ls title=%ls pid=%lu rect=%ld,%ld,%ld,%ld topmost=%d band=%lu", h, cls, ti, pid, r.left, r.top, r.right, r.bottom, !!(GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST), band);
-        return TRUE;
-    }, 0);
 }
 // Low-level hooks see real hardware input only (injected events are flagged), unlike GetLastInputInfo,
 // which other apps can bump with synthetic cursor nudges. Mouse counts after ~40 px of travel.
@@ -927,20 +905,8 @@ static void ArmMinute(HWND h) {
 static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
-    case WM_PAINT: {
-        static bool first = true;
-        if (h == gL.video && first) { first = false; Log(L"lock: first paint (%ls)", gL.player.ready ? L"video" : L"still"); }
-        if (h == gL.video) gL.player.Paint(h); else { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); }
-        return 0; }
+    case WM_PAINT: if (h == gL.video) gL.player.Paint(h); else { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); } return 0;
     case WM_TIMER:
-        if (w == T_DUMP) { KillTimer(h, T_DUMP); DumpWindows(L"after 3s"); return 0; }
-        if (w == T_PROBE) {
-            static uint32_t last; DWORD el = GetTickCount() - gL.startTick;
-            uint32_t hsh = FrameHash();
-            if (hsh != last) { Log(L"probe: video window picture changed at +%lu ms", el); last = hsh; }
-            if (el > 8000) KillTimer(h, T_PROBE);
-            return 0;
-        }
         if (w == T_FADE) {
             DWORD el = GetTickCount() - gL.fadeAt;
             double t = std::min(1.0, el / 250.0); t = t * t * (3 - 2 * t);   // 250 ms, eased
@@ -1057,16 +1023,13 @@ static void Activate() {
     SetWindowsHookExW(WH_KEYBOARD_LL, KbHook, hi, 0);
     SetWindowsHookExW(WH_MOUSE_LL, MsHook, hi, 0);
     SetTimer(gL.video, T_INPUT, 400, nullptr);
-    if (!gL.preview) { SetTimer(gL.video, T_DUMP, 3000, nullptr); SetTimer(gL.video, T_PROBE, 200, nullptr); DumpWindows(L"start"); }
     Log(L"lock overlay up (preview=%d)", gL.preview);
 }
 
 static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const std::wstring& profile, const std::wstring& frame, bool preview, bool standby) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     gL.preview = preview; gL.pob = pob; gL.mon = PrimaryRect(); gL.startTick = GetTickCount();
-    Log(L"lock: process started");
     SetupFonts(profile);
-    Log(L"lock: fonts ready (%ls)", gL.faceText.c_str());
     WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = LockProc; wc.lpszClassName = L"LiveWallLock";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
@@ -1081,7 +1044,6 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     if (frame != L"-") gL.player.SetPoster(frame);   // same picture Windows already shows: no flash, no black
     if (!standby) ShowWindow(gL.video, SW_SHOWNOACTIVATE);   // standby stays hidden: UAC prompts use this desktop too
     if (preview) SetForegroundWindow(gL.video);
-    Log(L"lock: windows + still ready");
 
     // Standby = Aura's approach: started while unlocked and parked VISIBLE at the bottom of the lock desktop, video
     // loaded and paused on frame 0 (no decoding). At the lock Windows just shows this desktop: nothing to create or
@@ -1250,19 +1212,23 @@ static void PrepareFromUser(HANDLE ut) {
 // Windows 11 draws the lock screen with LockApp.exe on the normal desktop, in a protected top layer no
 // ordinary window can sit above. Closing it makes Windows show the Winlogon desktop, where our overlay is.
 static void KillLockApp(DWORD sess) {
-    for (int i = 0; i < 60; i++) {   // ~3 s at 50 ms: it respawns a few times; kill each before it paints
+    for (int i = 0; i < 300; i++) {   // ~3 s at 10 ms: catch it before it draws its (black, pictureless) screen
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        PROCESSENTRY32W pe{sizeof pe}; int killed = 0;
+        PROCESSENTRY32W pe{sizeof pe};
         if (snap != INVALID_HANDLE_VALUE) {
             for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
                 DWORD ps = 0;
                 if (_wcsicmp(pe.szExeFile, L"LockApp.exe") || !ProcessIdToSessionId(pe.th32ProcessID, &ps) || ps != sess) continue;
-                if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID)) { TerminateProcess(h, 0); CloseHandle(h); killed++; }
+                if (HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
+                    FILETIME c{}, x, k, u, now; GetProcessTimes(h, &c, &x, &k, &u); GetSystemTimeAsFileTime(&now);
+                    auto q = [](FILETIME f) { return ULONGLONG(f.dwHighDateTime) << 32 | f.dwLowDateTime; };
+                    TerminateProcess(h, 0); CloseHandle(h);
+                    Log(L"svc: closed LockApp.exe, %llu ms old", (q(now) - q(c)) / 10000);
+                }
             }
             CloseHandle(snap);
         }
-        if (killed) Log(L"svc: closed LockApp.exe (%d)", killed);
-        Sleep(50);
+        Sleep(10);
     }
 }
 static void StartKillLockApp(DWORD sess) {
@@ -1325,8 +1291,8 @@ static DWORD WINAPI SvcHandler(DWORD ctrl, DWORD type, LPVOID data, LPVOID) {
         DWORD sess = ((WTSSESSION_NOTIFICATION*)data)->dwSessionId;
         HANDLE ut = nullptr;
         switch (type) {
-        case WTS_SESSION_LOCK:
-            if (SignalLock(sess)) StartKillLockApp(sess); else Launch(sess, false);
+        case WTS_SESSION_LOCK:   // with AllowLockScreen=0 LockApp still starts once in the background; killing it made Windows
+            if (!SignalLock(sess)) Launch(sess, false);   // switch desktops for ~0.5 s (black), so a parked overlay leaves it alone
             break;
         case WTS_CONSOLE_CONNECT:   // e.g. the sign-in screen after a sign-out
             if (WTSQueryUserToken(sess, &ut)) CloseHandle(ut); else Launch(sess, false);
