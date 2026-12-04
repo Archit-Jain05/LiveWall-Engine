@@ -27,12 +27,15 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3d10.h>
+#include <winhttp.h>
 #include <string>
 #include <vector>
 #include <map>
 #include <cstdint>
 #include <cwchar>
 #include <algorithm>
+#include <cmath>
+#include <ctime>
 #include <tlhelp32.h>
 
 static const wchar_t* APP_KEY = L"Software\\LiveWall";
@@ -101,7 +104,8 @@ static bool SaveJpeg(Gdiplus::Bitmap& b, const std::wstring& path) {
         }
     return false;
 }
-static bool SaveFirstFrame(const std::wstring& video, const std::wstring& out) {
+// One decoded frame (xRGB, top-down) at a fraction of the video's length.
+static bool ReadFrame(const std::wstring& video, double frac, std::vector<uint32_t>& px, UINT& w, UINT& h) {
     IMFAttributes* at = nullptr; MFCreateAttributes(&at, 1);
     at->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     IMFSourceReader* r = nullptr;
@@ -112,6 +116,14 @@ static bool SaveFirstFrame(const std::wstring& video, const std::wstring& out) {
     t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     hr = r->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, t);
     t->Release();
+    if (SUCCEEDED(hr) && frac > 0) {
+        PROPVARIANT d; PropVariantInit(&d);
+        if (SUCCEEDED(r->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &d))) {
+            PROPVARIANT p; PropVariantInit(&p); p.vt = VT_I8; p.hVal.QuadPart = LONGLONG(double(d.uhVal.QuadPart) * frac);
+            r->SetCurrentPosition(GUID_NULL, p);
+        }
+        PropVariantClear(&d);
+    }
     IMFSample* s = nullptr; DWORD flags = 0;
     for (int i = 0; SUCCEEDED(hr) && !s && i < 50 && !(flags & MF_SOURCE_READERF_ENDOFSTREAM); i++)
         hr = r->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &s);
@@ -119,7 +131,7 @@ static bool SaveFirstFrame(const std::wstring& video, const std::wstring& out) {
     if (s) {
         IMFMediaType* cur = nullptr; r->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur);
         UINT64 fs = 0; cur->GetUINT64(MF_MT_FRAME_SIZE, &fs);
-        UINT32 w = UINT32(fs >> 32), h = UINT32(fs);
+        w = UINT32(fs >> 32); h = UINT32(fs);
         UINT32 st = w * 4; cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &st);
         INT32 stride = INT32(st);
         MFVideoArea area; UINT32 asz;   // decoders pad 1080 to 1088; keep only the real picture
@@ -128,12 +140,139 @@ static bool SaveFirstFrame(const std::wstring& video, const std::wstring& out) {
         IMFMediaBuffer* b = nullptr; s->ConvertToContiguousBuffer(&b);
         BYTE* p = nullptr; DWORD len = 0; b->Lock(&p, nullptr, &len);
         BYTE* scan0 = stride < 0 ? p + size_t(-stride) * (h - 1) : p;
-        Gdiplus::Bitmap bmp(w, h, stride, PixelFormat32bppRGB, scan0);
-        ok = SaveJpeg(bmp, out);
+        px.resize(size_t(w) * h);
+        for (UINT y = 0; y < h; y++) memcpy(&px[size_t(y) * w], scan0 + ptrdiff_t(y) * stride, w * 4);
+        ok = true;
         b->Unlock(); b->Release(); s->Release();
     }
     r->Release();
+    return ok;
+}
+static bool SaveFirstFrame(const std::wstring& video, const std::wstring& out) {
+    std::vector<uint32_t> px; UINT w = 0, h = 0;
+    bool ok = ReadFrame(video, 0, px, w, h);
+    if (ok) { Gdiplus::Bitmap bmp(w, h, w * 4, PixelFormat32bppRGB, (BYTE*)px.data()); ok = SaveJpeg(bmp, out); }
     if (!ok) Log(L"frame: failed for %ls", video.c_str());
+    return ok;
+}
+static bool SavePng(Gdiplus::Bitmap& b, const std::wstring& path) {
+    UINT n = 0, sz = 0; Gdiplus::GetImageEncodersSize(&n, &sz);
+    std::vector<BYTE> buf(sz); auto* ici = (Gdiplus::ImageCodecInfo*)buf.data();
+    Gdiplus::GetImageEncoders(n, sz, ici);
+    for (UINT i = 0; i < n; i++) if (!wcscmp(ici[i].MimeType, L"image/png")) return b.Save(path.c_str(), &ici[i].Clsid, nullptr) == Gdiplus::Ok;
+    return false;
+}
+
+static void BoxBlur(std::vector<uint8_t>& a, int w, int h, int r);
+static const wchar_t* DEPTH_VER = L"|2";   // bump when the mask method changes: existing masks are rebuilt
+
+// ---------- depth effect: where the buildings are, so the clock can sit behind them ----------
+// Works on a downscaled frame: the sky is grown from the top edge through smooth, similar-coloured pixels;
+// everything else counts as foreground. Only for a still camera (compared with a frame from mid-video).
+// Output: a grey PNG the size of the video (255 = foreground), with a soft edge.
+static bool MakeDepthMask(const std::wstring& video, const std::wstring& out, const std::wstring& viz = L"") {
+    std::vector<uint32_t> a, b; UINT w = 0, h = 0, w2 = 0, h2 = 0;
+    if (!ReadFrame(video, 0, a, w, h)) return false;
+    const int SW = 480, SH = int(h * 480.0 / w + 0.5);
+    auto shrink = [&](const std::vector<uint32_t>& src, std::vector<float>& R, std::vector<float>& G, std::vector<float>& B) {
+        R.assign(SW * SH, 0); G.assign(SW * SH, 0); B.assign(SW * SH, 0); std::vector<int> n(SW * SH, 0);
+        for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) {
+            int i = int(y * SH / h) * SW + int(x * SW / w); uint32_t c = src[size_t(y) * w + x];
+            R[i] += c >> 16 & 255; G[i] += c >> 8 & 255; B[i] += c & 255; n[i]++;
+        }
+        for (int i = 0; i < SW * SH; i++) if (n[i]) { R[i] /= n[i]; G[i] /= n[i]; B[i] /= n[i]; }
+    };
+    std::vector<float> R, G, B; shrink(a, R, G, B);
+    auto lum = [&](int i) { return 0.299f * R[i] + 0.587f * G[i] + 0.114f * B[i]; };
+    if (ReadFrame(video, 0.5, b, w2, h2) && w2 == w && h2 == h) {   // still camera? most pixels must match
+        std::vector<float> R2, G2, B2; shrink(b, R2, G2, B2);
+        int moved = 0;
+        for (int i = 0; i < SW * SH; i++) if (fabsf(lum(i) - (0.299f * R2[i] + 0.587f * G2[i] + 0.114f * B2[i])) > 25) moved++;
+        if (moved > SW * SH * 3 / 10) { Log(L"depth: camera moves (%d%% changed), no mask", moved * 100 / (SW * SH)); DeleteFileW(out.c_str()); return false; }
+    }
+    std::vector<float> L(SW * SH), Gm(SW * SH, 0);
+    for (int i = 0; i < SW * SH; i++) L[i] = lum(i);
+    for (int y = 1; y < SH - 1; y++) for (int x = 1; x < SW - 1; x++) {   // Sobel edge strength
+        auto P = [&](int dx, int dy) { return L[(y + dy) * SW + x + dx]; };
+        float gx = P(1, -1) + 2 * P(1, 0) + P(1, 1) - P(-1, -1) - 2 * P(-1, 0) - P(-1, 1);
+        float gy = P(-1, 1) + 2 * P(0, 1) + P(1, 1) - P(-1, -1) - 2 * P(0, -1) - P(1, -1);
+        Gm[y * SW + x] = sqrtf(gx * gx + gy * gy) / 8;
+    }
+    std::vector<uint8_t> sky(SW * SH, 0); std::vector<int> q;
+    for (int x = 0; x < SW; x++) for (int y = 0; y < 2; y++) { int i = y * SW + x; if (Gm[i] < 6 && L[i] < 90) { sky[i] = 1; q.push_back(i); } }
+    for (size_t k = 0; k < q.size(); k++) {   // grow through smooth, similar neighbours
+        int i = q[k], x = i % SW, y = i / SW;
+        const int nb[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (auto& d : nb) {
+            int nx = x + d[0], ny = y + d[1]; if (nx < 0 || ny < 0 || nx >= SW || ny >= SH) continue;
+            int j = ny * SW + nx; if (sky[j]) continue;
+            float dc = fabsf(R[i] - R[j]) + fabsf(G[i] - G[j]) + fabsf(B[i] - B[j]);
+            if (Gm[j] < 10 && dc < 14 && L[j] < 205) { sky[j] = 1; q.push_back(j); }   // fog/haze counts as sky
+        }
+    }
+    // Full size: the coarse answer is bilinear up-sampled, then a guided filter (He et al.) with the full-size frame
+    // as the guide snaps its edge onto the real building outlines: crisp and in the right place, not a blurred staircase.
+    const size_t N = size_t(w) * h;
+    std::vector<float> P(N), I(N);
+    for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) {
+        float fx = std::min(float(SW - 1), std::max(0.f, (x + 0.5f) * SW / w - 0.5f)), fy = std::min(float(SH - 1), std::max(0.f, (y + 0.5f) * SH / h - 0.5f));
+        int x0 = int(fx), y0 = int(fy), x1 = std::min(x0 + 1, SW - 1), y1 = std::min(y0 + 1, SH - 1); float tx = fx - x0, ty = fy - y0;
+        auto F = [&](int xx, int yy) { return sky[yy * SW + xx] ? 0.f : 1.f; };
+        size_t i = size_t(y) * w + x; uint32_t c = a[i];
+        P[i] = (F(x0, y0) * (1 - tx) + F(x1, y0) * tx) * (1 - ty) + (F(x0, y1) * (1 - tx) + F(x1, y1) * tx) * ty;
+        I[i] = (0.299f * (c >> 16 & 255) + 0.587f * (c >> 8 & 255) + 0.114f * (c & 255)) / 255.f;
+    }
+    auto boxMean = [&](const std::vector<float>& src, std::vector<float>& dst, int r) {   // mean over a (2r+1)^2 window
+        std::vector<float> t(N); dst.resize(N);
+        for (UINT y = 0; y < h; y++) {
+            const float* s = &src[size_t(y) * w]; float* d = &t[size_t(y) * w]; double sum = 0; int n = 0;
+            for (int x = 0; x <= r && x < int(w); x++) { sum += s[x]; n++; }
+            for (int x = 0; x < int(w); x++) {
+                d[x] = float(sum / n);
+                if (x + r + 1 < int(w)) { sum += s[x + r + 1]; n++; }
+                if (x - r >= 0) { sum -= s[x - r]; n--; }
+            }
+        }
+        for (UINT x = 0; x < w; x++) {
+            double sum = 0; int n = 0;
+            for (int y = 0; y <= r && y < int(h); y++) { sum += t[size_t(y) * w + x]; n++; }
+            for (int y = 0; y < int(h); y++) {
+                dst[size_t(y) * w + x] = float(sum / n);
+                if (y + r + 1 < int(h)) { sum += t[size_t(y + r + 1) * w + x]; n++; }
+                if (y - r >= 0) { sum -= t[size_t(y - r) * w + x]; n--; }
+            }
+        }
+    };
+    const int GR = 8; const float EPS = 1e-4f;
+    std::vector<float> mI, mP, mII, mIP, tmp(N);
+    boxMean(I, mI, GR); boxMean(P, mP, GR);
+    for (size_t i = 0; i < N; i++) tmp[i] = I[i] * I[i];
+    boxMean(tmp, mII, GR);
+    for (size_t i = 0; i < N; i++) tmp[i] = I[i] * P[i];
+    boxMean(tmp, mIP, GR);
+    for (size_t i = 0; i < N; i++) {   // reuse: mII <- A, mIP <- B
+        float A = (mIP[i] - mI[i] * mP[i]) / (mII[i] - mI[i] * mI[i] + EPS);
+        mII[i] = A; mIP[i] = mP[i] - A * mI[i];
+    }
+    boxMean(mII, mI, GR); boxMean(mIP, mP, GR);
+    std::vector<uint8_t> fg(N);
+    for (size_t i = 0; i < N; i++) {
+        float q = (mI[i] * I[i] + mP[i] - 0.5f) * 1.8f + 0.5f;   // a little extra contrast keeps the edge crisp
+        fg[i] = uint8_t(std::clamp(q, 0.f, 1.f) * 255 + 0.5f);
+    }
+    std::vector<uint32_t> o(size_t(w) * h);
+    for (size_t i = 0; i < o.size(); i++) o[i] = 0xFF000000u | fg[i] * 0x010101u;
+    Gdiplus::Bitmap mb(w, h, w * 4, PixelFormat32bppRGB, (BYTE*)o.data());
+    bool ok = SavePng(mb, out);
+    if (!viz.empty()) {   // diagnostics: the frame with the foreground tinted red
+        for (size_t i = 0; i < o.size(); i++) {
+            uint32_t c = a[i]; int f = fg[i];
+            int r = (c >> 16 & 255) + (255 - (c >> 16 & 255)) * f / 2 / 255, g = (c >> 8 & 255) * (255 - f / 2) / 255, bl = (c & 255) * (255 - f / 2) / 255;
+            o[i] = 0xFF000000u | r << 16 | g << 8 | bl;
+        }
+        Gdiplus::Bitmap vb(w, h, w * 4, PixelFormat32bppRGB, (BYTE*)o.data()); SavePng(vb, viz);
+    }
+    Log(L"depth: mask %ls", ok ? out.c_str() : L"save failed");
     return ok;
 }
 // Fill-crop draw (same crop the video uses), for the still shown before the decoder is ready.
@@ -694,6 +833,8 @@ struct Lock {
     RECT mon{};
     bool preview = false, pob = false, shown = true, displayOff = false, signin = false, fading = false, fadeIn = false;
     DWORD inputAt = 0, startTick = 0, fadeAt = 0;
+    std::vector<uint8_t> depth;   // building mask at screen size (255 = in front of the clock); empty = no depth effect
+    int todayX = 0, todayY = 0;   // calendar: centre of today's circle (set while laying out the text)
     std::wstring faceBold = L"Segoe UI Variable Display", faceText = L"Segoe UI Variable Text", faceSemi = L"Segoe UI Variable Display Semib";
     int fwBold = FW_SEMIBOLD, fwSemi = FW_NORMAL;
 } gL;
@@ -746,92 +887,447 @@ static void Shadow(Dib& out, std::vector<uint8_t> a, int blur, int dy, int alpha
         }
 }
 
+// =====================================================================================
+// Lock widgets, iPadOS 26 style. Data is read whenever the overlay redraws (once a minute): the user's
+// Pulse helper values, LiveWall's own caches (weather, AI limits) and the Spotify window title.
+// =====================================================================================
+static const wchar_t* LW_HKLM = L"SOFTWARE\\LiveWall";
+static std::wstring gWeatherLocal, gAILocal;   // --render runs without admin rights: keeps data here instead of HKLM
+
+static std::wstring RegAny(HKEY root, const std::wstring& sub, const wchar_t* name) {   // string or number, as text
+    BYTE b[2048]; DWORD sz = sizeof b - 2, type = 0;
+    if (RegGetValueW(root, sub.c_str(), name, RRF_RT_REG_SZ | RRF_RT_REG_DWORD | RRF_RT_REG_QWORD, &type, b, &sz) != ERROR_SUCCESS) return L"";
+    if (type == REG_DWORD) return std::to_wstring(*(DWORD*)b);
+    if (type == REG_QWORD) return std::to_wstring(*(ULONGLONG*)b);
+    return (wchar_t*)b;
+}
+// The signed-in user's Pulse values: HKU\<sid> from the SYSTEM overlay, HKCU when run as the user (--render).
+static std::wstring PulseStr(const wchar_t* name) {
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid"), v;
+    if (!sid.empty()) v = RegAny(HKEY_USERS, sid + L"\\Software\\Pulse", name);
+    if (v.empty()) v = RegAny(HKEY_CURRENT_USER, L"Software\\Pulse", name);
+    return v;
+}
+
+struct LockInfo {
+    bool wx = false; int temp = 0, code = 0, hi = 0, lo = 0, dCode[4]{}, dHi[4]{}, dLo[4]{};
+    struct Row { std::wstring name; int pct, trend; };   // trend: 1 ahead of pace, -1 behind, 0 unknown
+    std::vector<Row> ai;
+    struct Dev { wchar_t glyph; int level; bool charging; };
+    std::vector<Dev> dev;
+    std::wstring song, artist;
+};
+
+// "Artist - Song" from the Spotify window title (it shows just "Spotify..." when paused).
+static void NowPlaying(std::wstring& song, std::wstring& artist) {
+    std::wstring t;
+    auto cb = [](HWND h, LPARAM p) -> BOOL {
+        wchar_t cls[64]; GetClassNameW(h, cls, 64);
+        if (wcsncmp(cls, L"Chrome_WidgetWin_", 17)) return TRUE;
+        DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+        HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); if (!pr) return TRUE;
+        wchar_t path[MAX_PATH]; DWORD n = MAX_PATH; bool sp = QueryFullProcessImageNameW(pr, 0, path, &n) && wcsstr(_wcslwr(path), L"\\spotify.exe");
+        CloseHandle(pr);
+        wchar_t title[256] = L""; if (sp) GetWindowTextW(h, title, 256);
+        if (sp && wcsstr(title, L" - ")) { *(std::wstring*)p = title; return FALSE; }
+        return TRUE;
+    };
+    if (HDESK d = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE)) { EnumDesktopWindows(d, cb, (LPARAM)&t); CloseDesktop(d); }
+    else EnumWindows(cb, (LPARAM)&t);
+    size_t k = t.find(L" - ");
+    if (k != std::wstring::npos) { artist = t.substr(0, k); song = t.substr(k + 3); }
+}
+
+static void GatherInfo(LockInfo& in) {
+    std::wstring w = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"Weather"); if (w.empty()) w = gWeatherLocal;
+    if (swscanf(w.c_str(), L"%d,%d,%d,%d;%d,%d,%d;%d,%d,%d;%d,%d,%d;%d,%d,%d", &in.temp, &in.code, &in.hi, &in.lo,
+                &in.dCode[0], &in.dHi[0], &in.dLo[0], &in.dCode[1], &in.dHi[1], &in.dLo[1], &in.dCode[2], &in.dHi[2], &in.dLo[2],
+                &in.dCode[3], &in.dHi[3], &in.dLo[3]) == 16) in.wx = true;
+    std::wstring a = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"AIRows"); if (a.empty()) a = gAILocal;
+    for (size_t p = 0; p < a.size();) {   // name \x1F pct \x1F trend \x1E ...
+        size_t e = a.find(L'\x1E', p); if (e == std::wstring::npos) e = a.size();
+        std::wstring r = a.substr(p, e - p); p = e + 1;
+        size_t f1 = r.find(L'\x1F'), f2 = f1 == std::wstring::npos ? f1 : r.find(L'\x1F', f1 + 1);
+        if (f2 != std::wstring::npos) in.ai.push_back({r.substr(0, f1), _wtoi(r.c_str() + f1 + 1), _wtoi(r.c_str() + f2 + 1)});
+    }
+    std::wstring cx = PulseStr(L"CodexWeek"); if (!cx.empty()) in.ai.push_back({L"Codex", _wtoi(cx.c_str()), 0});
+    if (in.ai.size() > 3) in.ai.resize(3);
+    SYSTEM_POWER_STATUS ps;
+    if (GetSystemPowerStatus(&ps) && ps.BatteryLifePercent <= 100) in.dev.push_back({0xE7F8, ps.BatteryLifePercent, ps.ACLineStatus == 1});
+    std::wstring d = PulseStr(L"Devices");   // name|level|kind|charging;...
+    for (size_t p = 0; p < d.size() && in.dev.size() < 4;) {
+        size_t e = d.find(L';', p); if (e == std::wstring::npos) e = d.size();
+        std::wstring r = d.substr(p, e - p); p = e + 1;
+        size_t b1 = r.find(L'|'), b2 = b1 == std::wstring::npos ? b1 : r.find(L'|', b1 + 1), b3 = b2 == std::wstring::npos ? b2 : r.find(L'|', b2 + 1);
+        if (b3 == std::wstring::npos) continue;
+        std::wstring kind = r.substr(b2 + 1, b3 - b2 - 1);
+        wchar_t g = kind == L"phone" ? 0xE8EA : kind == L"mouse" ? 0xE962 : kind == L"keyboard" ? 0xE765 : (kind == L"earbuds" || kind == L"headphones" || kind == L"headset") ? 0xE7F6 : 0xE772;
+        in.dev.push_back({g, _wtoi(r.c_str() + b1 + 1), r.substr(b3 + 1) == L"1"});
+    }
+    NowPlaying(in.song, in.artist);
+}
+
+// ---------- weather: Open-Meteo (same source as the Pulse widget), cached 30 min ----------
+static std::string HttpGet(const wchar_t* host, const std::wstring& path) {
+    std::string body;
+    HINTERNET s = WinHttpOpen(L"LiveWall", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return body;
+    WinHttpSetTimeouts(s, 5000, 5000, 5000, 8000);
+    if (HINTERNET c = WinHttpConnect(s, host, INTERNET_DEFAULT_HTTPS_PORT, 0)) {
+        if (HINTERNET r = WinHttpOpenRequest(c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) {
+            if (WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr)) {
+                char buf[8192]; DWORD n = 0;
+                while (WinHttpReadData(r, buf, sizeof buf, &n) && n) body.append(buf, n);
+            }
+            WinHttpCloseHandle(r);
+        }
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return body;
+}
+static size_t JsonKey(const std::string& js, const char* key, size_t from) {   // position of the value after "key":
+    size_t p = js.find(std::string("\"") + key + "\"", from);
+    if (p == std::string::npos) return p;
+    p += strlen(key) + 2;
+    while (p < js.size() && (js[p] == ' ' || js[p] == ':')) p++;
+    return p;
+}
+static std::vector<double> JsonNums(const std::string& js, const char* key, size_t from) {   // "key": n  or  "key": [n, n, ...]
+    std::vector<double> v; size_t p = JsonKey(js, key, from);
+    if (p == std::string::npos) return v;
+    bool arr = js[p] == '['; if (arr) p++;
+    const char* s = js.c_str();
+    while (p < js.size()) {
+        while (js[p] == ' ') p++;
+        char* e; double d = strtod(s + p, &e);
+        if (e == s + p) break;
+        v.push_back(d); p = e - s;
+        if (!arr || p >= js.size() || js[p] != ',') break;
+        p++;
+    }
+    return v;
+}
+static bool WeatherStale() {
+    std::wstring at = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherAt");
+    return gWeatherLocal.empty() && (at.empty() || time(nullptr) - _wtoi64(at.c_str()) > 1800);
+}
+static bool WeatherFetch() {
+    std::wstring lat = PulseStr(L"Lat"), lon = PulseStr(L"Lon");
+    if (lat.empty() || lon.empty()) return false;
+    std::string js = HttpGet(L"api.open-meteo.com", L"/v1/forecast?latitude=" + lat + L"&longitude=" + lon +
+        L"&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=5");
+    size_t cur = js.find("\"current\":{"), day = js.find("\"daily\":{");
+    if (cur == std::string::npos || day == std::string::npos) { Log(L"weather: no data (%u bytes)", (unsigned)js.size()); return false; }
+    auto t = JsonNums(js, "temperature_2m", cur), c = JsonNums(js, "weather_code", cur);
+    auto dc = JsonNums(js, "weather_code", day), hi = JsonNums(js, "temperature_2m_max", day), lo = JsonNums(js, "temperature_2m_min", day);
+    if (t.empty() || c.empty() || dc.size() < 5 || hi.size() < 5 || lo.size() < 5) return false;
+    wchar_t buf[256]; int n = swprintf(buf, 256, L"%d,%d,%d,%d", int(lround(t[0])), int(c[0]), int(lround(hi[0])), int(lround(lo[0])));
+    for (int i = 1; i < 5; i++) n += swprintf(buf + n, 256 - n, L";%d,%d,%d", int(dc[i]), int(lround(hi[i])), int(lround(lo[i])));
+    std::wstring at = std::to_wstring(time(nullptr));
+    if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"Weather", REG_SZ, buf, DWORD((wcslen(buf) + 1) * 2)) != ERROR_SUCCESS) gWeatherLocal = buf;
+    else RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherAt", REG_SZ, at.c_str(), DWORD((at.size() + 1) * 2));
+    return true;
+}
+static const wchar_t* WeatherGlyph(int code) {   // WMO code -> Segoe UI Symbol
+    if (code == 0) return L"\x2600";                          // sun
+    if (code <= 2) return L"\x26C5";                          // sun behind cloud
+    if (code == 3 || code == 45 || code == 48) return L"\x2601";
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return L"\x2744";
+    if (code >= 95) return L"\x26C8";                         // thunder
+    return L"\x2602";                                         // drizzle / rain / showers
+}
+
+// ---------- AI limits: Claude accounts from cswap (run as the user by the service) ----------
+static std::wstring AiRowsFromCswap(const std::string& js) {
+    std::wstring rows;
+    for (size_t p = JsonKey(js, "email", 0); p != std::string::npos; ) {
+        size_t next = JsonKey(js, "email", p);
+        size_t q = js.find('"', p + 1); std::string email = js.substr(p + 1, q == std::string::npos ? 0 : q - p - 1);
+        std::wstring name;   // "architjain2005@..." -> "Archit": local part up to a dot/digit, 6 letters
+        for (char ch : email) { if (ch == '@' || ch == '.' || isdigit((unsigned char)ch) || name.size() >= 6) break; name += wchar_t(name.empty() ? toupper(ch) : ch); }
+        size_t sev = JsonKey(js, "sevenDay", p);
+        if (sev != std::string::npos && (next == std::string::npos || sev < next)) {
+            auto pct = JsonNums(js, "pct", sev);
+            size_t ah = JsonKey(js, "aheadOfPace", sev);
+            int trend = ah != std::string::npos && (next == std::string::npos || ah < next) ? (js.compare(ah, 4, "true") ? -1 : 1) : 0;
+            if (!pct.empty()) rows += L"Claude " + name + L"\x1F" + std::to_wstring(int(lround(pct[0]))) + L"\x1F" + std::to_wstring(trend) + L"\x1E";
+        }
+        p = next;
+    }
+    return rows;
+}
+
+// Run a console program hidden and return what it prints. With a token it runs as that user (the SYSTEM
+// service uses this for cswap, which reads the user's own Claude logins); without, as the caller.
+static std::string RunCapture(HANDLE userTok, std::wstring cmd) {
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE}; HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return "";
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{sizeof si}; si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr; si.hStdError = wr; si.lpDesktop = (LPWSTR)L"winsta0\\default";
+    PROCESS_INFORMATION pi{}; void* env = nullptr; BOOL ok;
+    if (userTok) {
+        CreateEnvironmentBlock(&env, userTok, FALSE);
+        ok = CreateProcessAsUserW(userTok, nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env, nullptr, &si, &pi);
+    } else ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    std::string out;
+    if (ok) {
+        char buf[4096]; DWORD n;
+        while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n) out.append(buf, n);
+        WaitForSingleObject(pi.hProcess, 10000); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    CloseHandle(rd); if (env) DestroyEnvironmentBlock(env);
+    return out;
+}
+
+static std::wstring MaskFor(const std::wstring& still) {   // lock3.jpg -> lock3-mask.png
+    size_t dot = still.find_last_of(L'.');
+    return (dot == std::wstring::npos ? still : still.substr(0, dot)) + L"-mask.png";
+}
+static void LoadDepth(const std::wstring& png, int W, int H) {   // building mask scaled to the screen
+    gL.depth.clear();
+    if (png.empty() || GetFileAttributesW(png.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    Gdiplus::Bitmap src(png.c_str());
+    if (src.GetLastStatus() != Gdiplus::Ok) return;
+    Dib d(W, H);
+    { Gdiplus::Graphics g(d.dc); g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear); g.DrawImage(&src, 0, 0, W, H); }
+    gL.depth.resize(size_t(W) * H);
+    for (size_t i = 0; i < gL.depth.size(); i++) gL.depth[i] = uint8_t(d.px[i] >> 8);
+}
+
+// ---------- drawing ----------
 static void DrawOverlay(Dib& out) {
-    int W = out.w, H = out.h;
-    double s = GetDpiForSystem() / 96.0;
-    auto S = [&](double v) { return int(v * s + 0.5); };
-    Dib mask(W, H);
-    out.Clear();
-    SetBkMode(mask.dc, TRANSPARENT); SetTextColor(mask.dc, RGB(255, 255, 255));
     using namespace Gdiplus;
-
+    const int W = out.w, H = out.h;
+    const double k = H / 1080.0;   // layout units: a 1080-tall screen
+    auto K = [&](double v) { return int(lround(v * k)); };
+    out.Clear();
+    LockInfo in; GatherInfo(in);
     SYSTEMTIME st; GetLocalTime(&st);
-    wchar_t date[64], hh[4], mm[4];
-    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd d MMM", date, 64, nullptr);
-    swprintf(hh, 4, L"%d", st.wHour % 12 ? st.wHour % 12 : 12);
-    swprintf(mm, 4, L"%02d", st.wMinute);
-
-    // ---------- clock: same look as the Pulse desktop clock (macOS lock-screen style):
-    // date line (Medium) over a big Bold time, soft white, tight spacing, soft shadow. No card.
-    {
-        const wchar_t* face = gL.faceText.c_str();
-        int dateEm = int(17 * 1.25 * 4 / 3 * s / 1.25 + 0.5), timeEm = int(92 * 1.25 * 4 / 3 * s / 1.25 + 0.5);
-        int dateY = H * 8 / 100, timeY = dateY + dateEm * 3 / 4;
-        wchar_t tstr[16]; swprintf(tstr, 16, L"%ls:%ls", hh, mm);
-        wchar_t dstr[96]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd d MMMM", dstr, 96, nullptr);
-
-        mask.Clear();
-        HFONT ft = MakeFont(face, timeEm, FW_BOLD);
-        HGDIOBJ o = SelectObject(mask.dc, ft); SetTextCharacterExtra(mask.dc, -int(timeEm * 0.04));
-        Text(mask.dc, ft, 0, timeY, W, int(timeEm * 1.3), tstr, DT_CENTER);
-        SetTextCharacterExtra(mask.dc, 0); SelectObject(mask.dc, o); DeleteObject(ft);
-        std::vector<uint8_t> tm1 = Grab(mask);
-        mask.Clear();
-        HFONT fd = MakeFont(face, dateEm, FW_MEDIUM);
-        Text(mask.dc, fd, 0, dateY, W, int(dateEm * 1.4), dstr, DT_CENTER); DeleteObject(fd);
-        std::vector<uint8_t> dt1 = Grab(mask);
-
-        std::vector<uint8_t> both(tm1); for (size_t i = 0; i < both.size(); i++) both[i] = std::max(both[i], dt1[i]);
-        Shadow(out, both, S(10), S(2), 70);
-        for (size_t i = 0; i < both.size(); i++) {
-            if (tm1[i]) Blend(out.px[i], 255, 255, 255, tm1[i] * 215 / 255);
-            if (dt1[i]) Blend(out.px[i], 255, 255, 255, dt1[i] * 200 / 255);
+    Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
+    {   // soft dark fade from the left edge so the widget column reads over bright neon (no card)
+        const int sx = K(620);
+        for (int x = 0; x < std::min(sx, W); x++) {
+            const int flat = K(250);   // full strength under the column, then fading out
+            double f = x < flat ? 1.0 : 1.0 - double(x - flat) / (sx - flat); int a = int(150 * pow(f, 1.3));
+            for (int y = 0; y < H; y++) Blend(out.px[size_t(y) * W + x], 0, 0, 0, a);
         }
     }
-    // ---------- date line + calendar (left column, like iOS widgets) ----------
-    HFONT fDate = MakeFont(gL.faceSemi, S(24), gL.fwSemi), fMonth = MakeFont(gL.faceSemi, S(17), gL.fwSemi),
-          fDay = MakeFont(gL.faceText, S(13), FW_NORMAL), fDayB = MakeFont(gL.faceBold, S(13), FW_BOLD),
-          fWk = MakeFont(gL.faceText, S(11), FW_NORMAL);
-    DWORD fdw = 6; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&fdw, 2);
-    int first = (fdw + 1) % 7;   // LOCALE: 0=Mon..6=Sun -> 0=Sun..6=Sat
-    SYSTEMTIME d1 = st; d1.wDay = 1; FILETIME ft; SystemTimeToFileTime(&d1, &ft); FileTimeToSystemTime(&ft, &d1);
-    int startCol = (d1.wDayOfWeek - first + 7) % 7;
-    static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    int days = mdays[st.wMonth - 1] + (st.wMonth == 2 && (st.wYear % 4 == 0 && (st.wYear % 100 || st.wYear % 400 == 0)));
-    int rowH = S(28), cw = S(252), cx = S(40), cy = H * 30 / 100;
-    int pad = S(14), colW = (cw - 2 * pad) / 7, gridY = cy + S(62);
-    auto cell = [&](int day, int& x, int& y) { int i = startCol + day - 1; x = cx + pad + (i % 7) * colW; y = gridY + (i / 7) * rowH; };
-    int tx, ty; cell(st.wDay, tx, ty);
 
-    // all white text in one mask -> shadow -> fill
-    mask.Clear();
-    wchar_t mon[32]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM", mon, 32, nullptr);
-    Text(mask.dc, fMonth, cx + pad + S(4), cy, cw, S(26), mon, DT_LEFT);
-    for (int d = 1; d <= days; d++) {
-        if (d == st.wDay) continue;
-        int x, y; cell(d, x, y); wchar_t n[4]; swprintf(n, 4, L"%d", d);
-        Text(mask.dc, fDay, x, y, colW, rowH, n, DT_CENTER);
+    std::vector<HFONT> fonts;
+    auto F = [&](double px, int weight, const wchar_t* face = nullptr) {
+        HFONT f = MakeFont(face ? face : gL.faceText.c_str(), std::max(1, K(px)), weight); fonts.push_back(f); return f; };
+    // text items: ink 0 = white, 1 = muted white, 2 = black (on white shapes). align: TA_LEFT/RIGHT/CENTER on the
+    // baseline, or BOX = centred in a box around (x, y) (icon glyphs)
+    const UINT BOX = 0xFFFF;
+    struct T { HFONT f; std::wstring s; int x, y; UINT align; int ink; };
+    std::vector<T> texts;
+    auto Tx = [&](HFONT f, const std::wstring& s, int x, int y, UINT al, int ink = 0) { texts.push_back({f, s, x, y, al, ink}); };
+    auto Fit = [&](HFONT f, std::wstring s, int maxw) {
+        HGDIOBJ o = SelectObject(m.dc, f); SIZE z;
+        auto wid = [&](const std::wstring& t) { GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); return int(z.cx); };
+        if (wid(s) > maxw) { while (s.size() > 1 && wid(s + L"\x2026") > maxw) s.pop_back(); s += L"\x2026"; }
+        SelectObject(m.dc, o); return s; };
+    auto drawTexts = [&](int ink) {   // ink -1: everything except black (for the shadow)
+        for (auto& t : texts) {
+            if (ink < 0 ? t.ink == 2 : t.ink != ink) continue;
+            HGDIOBJ o = SelectObject(m.dc, t.f);
+            int x = t.x, y = t.y; UINT al = t.align;
+            if (al == BOX) {   // centre the actual ink on (x, y): one glyph by its black box, digits by width + cap height
+                SIZE z; GetTextExtentPoint32W(m.dc, t.s.c_str(), int(t.s.size()), &z);
+                OUTLINETEXTMETRICW otm{}; otm.otmSize = sizeof otm; GetOutlineTextMetricsW(m.dc, sizeof otm, &otm);
+                x = t.x - z.cx / 2; y = t.y + int(otm.otmsCapEmHeight) / 2;
+                GLYPHMETRICS gm; MAT2 id{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+                if (t.s.size() == 1 && GetGlyphOutlineW(m.dc, t.s[0], GGO_METRICS, &gm, 0, nullptr, &id) != GDI_ERROR) {
+                    x = t.x - gm.gmptGlyphOrigin.x - int(gm.gmBlackBoxX) / 2;
+                    y = t.y + gm.gmptGlyphOrigin.y - int(gm.gmBlackBoxY) / 2;
+                }
+                al = TA_LEFT;
+            }
+            SetTextAlign(m.dc, al | TA_BASELINE); TextOutW(m.dc, x, y, t.s.c_str(), int(t.s.size()));
+            SelectObject(m.dc, o);
+        }
+    };
+    auto pass = [&](auto draw, int r, int g, int b, int a) {   // draw white coverage into m, blend it in one colour
+        m.Clear(); draw(); GdiFlush();
+        size_t n = size_t(W) * H;
+        for (size_t i = 0; i < n; i++) { int c = m.px[i] >> 8 & 255; if (c) Blend(out.px[i], r, g, b, c * a / 255); }
+    };
+
+    // ---------- the big clock: tall condensed SF Pro, frosted white, cut by the buildings (depth effect) ----------
+    {
+        wchar_t ts[16]; swprintf(ts, 16, L"%d:%02d", st.wHour % 12 ? st.wHour % 12 : 12, st.wMinute);
+        const int top = K(112), capH = K(350);
+        HFONT probe = MakeFont(gL.faceBold, 1000, gL.fwBold);
+        HGDIOBJ o = SelectObject(m.dc, probe);
+        OUTLINETEXTMETRICW otm{}; otm.otmSize = sizeof otm;
+        UINT cap = GetOutlineTextMetricsW(m.dc, sizeof otm, &otm) && otm.otmsCapEmHeight ? otm.otmsCapEmHeight : 700;
+        TEXTMETRICW tm; GetTextMetricsW(m.dc, &tm);
+        SelectObject(m.dc, o); DeleteObject(probe);
+        int em = capH * 1000 / int(cap);
+        // GDI text at this size has rough edges: take the glyph OUTLINES instead (traced at 4x for sub-pixel
+        // precision) and fill them with GDI+ anti-aliasing, so the digits are smooth and sharp
+        const int SS = 4;
+        HFONT fc = CreateFontW(-em * SS, tm.tmAveCharWidth * em / 1000 * 50 / 100 * SS, 0, 0, gL.fwBold, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, gL.faceBold.c_str());
+        m.Clear();
+        o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_CENTER | TA_BASELINE); SetTextCharacterExtra(m.dc, K(6) * SS);
+        BeginPath(m.dc); TextOutW(m.dc, W / 2 * SS, (top + capH) * SS, ts, int(wcslen(ts))); EndPath(m.dc);
+        SetTextCharacterExtra(m.dc, 0); SelectObject(m.dc, o); DeleteObject(fc);
+        int np = GetPath(m.dc, nullptr, nullptr, 0);
+        if (np > 0) {
+            std::vector<POINT> pt(np); std::vector<BYTE> ty(np); GetPath(m.dc, pt.data(), ty.data(), np);
+            std::vector<PointF> gp(np); std::vector<BYTE> gt(np);
+            for (int i = 0; i < np; i++) {
+                gp[i] = PointF(pt[i].x / float(SS), pt[i].y / float(SS));
+                BYTE t = ty[i] & ~PT_CLOSEFIGURE;
+                gt[i] = BYTE(t == PT_MOVETO ? PathPointTypeStart : t == PT_LINETO ? PathPointTypeLine : PathPointTypeBezier) |
+                        BYTE(ty[i] & PT_CLOSEFIGURE ? PathPointTypeCloseSubpath : 0);
+            }
+            GraphicsPath path(gp.data(), gt.data(), np, FillModeWinding);
+            Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            SolidBrush wb(Color(255, 255, 255, 255)); g.FillPath(&wb, &path);
+        }
+        AbortPath(m.dc); GdiFlush();
+        bool dep = gL.depth.size() == size_t(W) * H;
+        for (int y = std::max(0, top - K(30)); y < std::min(H, top + capH + K(30)); y++) {
+            double t = std::clamp((y - top) / double(capH), 0.0, 1.0);
+            int ga = int(150 - 58 * t);   // frosted glass: see-through, brighter at the top
+            for (int x = 0; x < W; x++) {
+                size_t i = size_t(y) * W + x; int c = m.px[i] >> 8 & 255; if (!c) continue;
+                int a = c * ga / 255; if (dep) a = a * (255 - gL.depth[i]) / 255;
+                Blend(out.px[i], 236, 238, 244, a);
+            }
+        }
     }
-    std::vector<uint8_t> txt = Grab(mask);
-    mask.Clear();   // muted: weekday initials
-    for (int i = 0; i < 7; i++) {
-        int dow = (first + i) % 7;   // 0=Sun; locale names run Mon(1)..Sun(7)
-        wchar_t nm[16]; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTESTDAYNAME1 + (dow + 6) % 7, nm, 16);
-        Text(mask.dc, fWk, cx + pad + i * colW, cy + S(34), colW, S(20), nm, DT_CENTER);
+    // ---------- header: lock + short date ----------
+    wchar_t ds[48]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd MMM d", ds, 48, nullptr);
+    Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE72E", W / 2, K(44), BOX);
+    Tx(F(20, FW_BOLD), ds, W / 2, K(91), TA_CENTER);
+
+    // ---------- left column ----------
+    const int x0 = K(56), cw = K(168), xr = x0 + cw;
+    // calendar
+    {
+        HFONT fLbl = F(11.5, FW_BOLD), fWk = F(10, FW_BOLD), fNum = F(11.5, FW_MEDIUM), fNumB = F(11.5, FW_BOLD);
+        wchar_t mon[32]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM", mon, 32, nullptr); _wcsupr(mon);
+        Tx(fLbl, mon, x0 + K(3), K(104), TA_LEFT);
+        DWORD fdw = 6; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&fdw, 2);
+        int first = (fdw + 1) % 7;   // LOCALE: 0=Mon..6=Sun -> 0=Sun..6=Sat
+        SYSTEMTIME d1 = st; d1.wDay = 1; FILETIME ft; SystemTimeToFileTime(&d1, &ft); FileTimeToSystemTime(&ft, &d1);
+        int startCol = (d1.wDayOfWeek - first + 7) % 7;
+        static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        int days = mdays[st.wMonth - 1] + (st.wMonth == 2 && (st.wYear % 4 == 0 && (st.wYear % 100 || st.wYear % 400 == 0)));
+        double colW = cw / 7.0;
+        for (int i = 0; i < 7; i++) {
+            int dow = (first + i) % 7;
+            wchar_t nm[16]; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTESTDAYNAME1 + (dow + 6) % 7, nm, 16); nm[1] = 0;
+            Tx(fWk, nm, x0 + int(colW * (i + 0.5)), K(126), TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
+        }
+        for (int d = 1; d <= days; d++) {
+            int idx = startCol + d - 1, col = idx % 7, row = idx / 7, dow = (first + col) % 7;
+            wchar_t n[4]; swprintf(n, 4, L"%d", d);
+            int cx = x0 + int(colW * (col + 0.5)), by = K(150 + row * 22);
+            if (d == st.wDay) Tx(fNumB, n, cx, by, TA_CENTER, 2);
+            else Tx(fNum, n, cx, by, TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
+        }
+        int idx = startCol + st.wDay - 1;
+        gL.todayX = x0 + int(colW * (idx % 7 + 0.5)); gL.todayY = K(150 + idx / 7 * 22) - K(3.8);
     }
-    std::vector<uint8_t> muted = Grab(mask);
-    { std::vector<uint8_t> all(txt); for (size_t i = 0; i < all.size(); i++) all[i] = std::max(all[i], muted[i]);
-      Shadow(out, all, S(6), S(2), 110); }
-    for (size_t i = 0; i < txt.size(); i++) { Blend(out.px[i], 255, 255, 255, txt[i] * 240 / 255); Blend(out.px[i], 255, 255, 255, muted[i] * 150 / 255); }
-    // today: accent dot + bold number
-    mask.Clear();
-    { Graphics g(mask.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-      int d = S(24); g.FillEllipse(&b, tx + (colW - d) / 2, ty + (rowH - d) / 2, d, d); }
-    Composite(out, mask, RGB(10, 132, 255), 255);
-    mask.Clear();
-    { wchar_t n[4]; swprintf(n, 4, L"%d", st.wDay); Text(mask.dc, fDayB, tx, ty, colW, rowH, n, DT_CENTER); }
-    Composite(out, mask, RGB(255, 255, 255), 255);
-    for (HFONT f : {fDate, fMonth, fDay, fDayB, fWk}) DeleteObject(f);
+    // weather
+    HFONT fSm = F(12, FW_MEDIUM), fSmB = F(12, FW_BOLD), fWx = F(16, FW_NORMAL, L"Segoe UI Symbol"), fWxS = F(13.5, FW_NORMAL, L"Segoe UI Symbol");
+    if (in.wx) {
+        Tx(F(35, FW_NORMAL), std::to_wstring(in.temp) + L"\x00B0", x0, K(331), TA_LEFT);
+        Tx(fWx, WeatherGlyph(in.code), xr, K(306), TA_RIGHT);
+        Tx(fSm, L"\x2191" + std::to_wstring(in.hi) + L"\x00B0", xr, K(322), TA_RIGHT);
+        Tx(fSm, L"\x2193" + std::to_wstring(in.lo) + L"\x00B0", xr, K(337), TA_RIGHT);
+        for (int i = 0; i < 4; i++) {
+            SYSTEMTIME dd = st; FILETIME ft; SystemTimeToFileTime(&dd, &ft);
+            ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}}; u.QuadPart += ULONGLONG(i + 1) * 864000000000ULL;
+            ft = {u.LowPart, u.HighPart}; FileTimeToSystemTime(&ft, &dd);
+            wchar_t dn[16]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &dd, L"ddd", dn, 16, nullptr);
+            int by = K(368 + i * 25);
+            Tx(fSm, dn, x0, by, TA_LEFT);
+            Tx(fWxS, WeatherGlyph(in.dCode[i]), x0 + K(46), by, TA_LEFT);
+            Tx(fSm, std::to_wstring(in.dLo[i]), xr - K(33), by, TA_RIGHT, 1);
+            Tx(fSmB, std::to_wstring(in.dHi[i]) + L"\x00B0", xr, by, TA_RIGHT);
+        }
+    } else Tx(fSm, L"Weather unavailable", x0, K(331), TA_LEFT, 1);
+    // AI limits: weekly %, a triangle when the pace is known (up = using it faster than the week allows)
+    for (size_t i = 0; i < in.ai.size(); i++) {
+        int by = K(484 + i * 19);
+        Tx(fSm, in.ai[i].name, x0 + K(11), by, TA_LEFT);
+        Tx(fSm, std::to_wstring(in.ai[i].pct) + L"%", xr, by, TA_RIGHT);
+    }
+    // now playing
+    const int tcx = x0 + K(22), tcy = K(590);
+    Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE8D6", tcx, tcy, BOX, 2);
+    int tx = x0 + K(54);
+    if (!in.song.empty()) {
+        Tx(fSm, Fit(fSm, in.song, xr - tx), tx, K(586), TA_LEFT);
+        HFONT fA = F(11, FW_NORMAL); Tx(fA, Fit(fA, in.artist, xr - tx), tx, K(602), TA_LEFT, 1);
+    } else { Tx(fSm, L"Not  playing", tx, K(586), TA_LEFT, 1); Tx(F(11, FW_NORMAL), L"Spotify", tx, K(602), TA_LEFT, 1); }
+    // battery rings, 2 x 2
+    const int rr = K(28); const float sw = float(4.5 * k);
+    auto ringC = [&](size_t i, int& cx, int& cy) { cx = x0 + K(i % 2 ? 122 : 42); cy = K(i < 2 ? 693 : 773); };
+    HFONT fIco = F(16, FW_NORMAL, L"Segoe Fluent Icons");
+    for (size_t i = 0; i < in.dev.size(); i++) { int cx, cy; ringC(i, cx, cy); Tx(fIco, std::wstring(1, in.dev[i].glyph), cx, cy, BOX); }
+    // analog clock numbers
+    const int acx = x0 + K(84), acy = K(898), ar = K(77);
+    HFONT fAn = F(13, FW_MEDIUM);
+    for (int n = 1; n <= 12; n++) {
+        double ang = (n * 30 - 90) * 3.14159265 / 180;
+        Tx(fAn, std::to_wstring(n), acx + int(cos(ang) * ar * 0.76), acy + int(sin(ang) * ar * 0.76), BOX);
+    }
+
+    // ---------- passes (back to front) ----------
+    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+               g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 255, 255, 255, 30);                   // clock face, frosted glass
+    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), float(1.3 * k));
+               g.DrawEllipse(&p, float(acx - ar), float(acy - ar), float(2 * ar), float(2 * ar)); }, 255, 255, 255, 70);   // its rim
+    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), sw);
+               for (size_t i = 0; i < in.dev.size(); i++) { int cx, cy; ringC(i, cx, cy); g.DrawEllipse(&p, float(cx - rr), float(cy - rr), float(2 * rr), float(2 * rr)); } },
+         255, 255, 255, 60);                                                                                // ring tracks
+    { m.Clear(); drawTexts(-1); GdiFlush(); Shadow(out, Grab(m), std::max(1, K(2)), std::max(1, K(1)), 90); }   // tight text shadow
+    auto arcs = [&](int want) {   // 0 white, 1 charging (green), 2 low (red)
+        Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+        Pen p(Color(255, 255, 255, 255), sw); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+        for (size_t i = 0; i < in.dev.size(); i++) {
+            auto& d = in.dev[i]; int kind = d.charging ? 1 : d.level < 20 ? 2 : 0;
+            if (kind != want || d.level <= 0) continue;
+            int cx, cy; ringC(i, cx, cy);
+            g.DrawArc(&p, float(cx - rr), float(cy - rr), float(2 * rr), float(2 * rr), -90.f, float(std::min(100, d.level)) * 3.6f);
+        }
+    };
+    pass([&] {
+        arcs(0);
+        Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+        g.FillEllipse(&b, float(gL.todayX - K(10)), float(gL.todayY - K(10)), float(K(20)), float(K(20)));   // today
+        g.FillEllipse(&b, float(tcx - K(22)), float(tcy - K(22)), float(K(44)), float(K(44)));             // music tile
+        for (size_t i = 0; i < in.ai.size(); i++) {                                                         // pace triangles
+            if (!in.ai[i].trend) continue;
+            float tx0 = float(x0 + K(1)), ty = float(K(484 + i * 19) - K(4)), tw = float(K(7)), th = float(K(6));
+            PointF up[3] = {{tx0, ty + th / 2}, {tx0 + tw, ty + th / 2}, {tx0 + tw / 2, ty - th / 2}};
+            PointF dn[3] = {{tx0, ty - th / 2}, {tx0 + tw, ty - th / 2}, {tx0 + tw / 2, ty + th / 2}};
+            g.FillPolygon(&b, in.ai[i].trend > 0 ? up : dn, 3);
+        }
+        double hA = ((st.wHour % 12) + st.wMinute / 60.0) * 30 - 90, mA = st.wMinute * 6 - 90;   // hands
+        auto hand = [&](double deg, double len, float w) {
+            Pen p(Color(255, 255, 255, 255), w); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+            double r = deg * 3.14159265 / 180;
+            g.DrawLine(&p, float(acx), float(acy), float(acx + cos(r) * ar * len), float(acy + sin(r) * ar * len));
+        };
+        hand(hA, 0.50, float(5.5 * k)); hand(mA, 0.80, float(3.5 * k));
+        g.FillEllipse(&b, float(acx - K(4.5)), float(acy - K(4.5)), float(K(9)), float(K(9)));
+    }, 255, 255, 255, 238);
+    pass([&] { arcs(1); }, 48, 209, 88, 255);
+    pass([&] { arcs(2); }, 255, 69, 58, 255);
+    pass([&] { drawTexts(0); }, 255, 255, 255, 238);
+    pass([&] { drawTexts(1); }, 255, 255, 255, 135);
+    pass([&] { drawTexts(2); }, 0, 0, 0, 255);
+    for (HFONT f : fonts) DeleteObject(f);
 }
 
 static void ShowLayer(Dib& d, BYTE alpha) {   // a premultiplied picture into the overlay window
@@ -858,7 +1354,16 @@ static void LockShow(bool show) {
     gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(gL.pob));
 }
 
-enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, WM_APP_INPUT = WM_APP + 7 };
+enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, WM_APP_INPUT = WM_APP + 7, WM_APP_REDRAW = WM_APP + 9 };
+
+// Weather refresh in the background while the lock screen is up (cache older than 30 min), then redraw.
+static volatile LONG gWxBusy;
+static void WeatherRefresh() {
+    if (!WeatherStale() || InterlockedExchange(&gWxBusy, 1)) return;
+    CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        if (WeatherFetch()) PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
+        InterlockedExchange(&gWxBusy, 0); return 0; }, nullptr, 0, nullptr));
+}
 
 // Cross-fades between the curtain (video + clock above everything) and the sign-in screen. The overlay window takes a
 // frozen copy of the current frame with the clock on it, so it can fade over LogonUI while the live video sits behind it.
@@ -923,7 +1428,11 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        if (w == T_MINUTE) { if (IsWindowVisible(gL.over) && !gL.fading) RenderOverlay(); ArmMinute(h); }   // parked clock stays current too
+        if (w == T_MINUTE) {   // parked clock stays current too; weather is only fetched while locked
+            if (gL.shown) WeatherRefresh();
+            if (IsWindowVisible(gL.over) && !gL.fading && !gL.signin) RenderOverlay();
+            ArmMinute(h);
+        }
         if (w == T_INPUT && gL.shown && !gL.preview && !gL.signin && !gL.fading) {   // LogonUI creates its own topmost window after us: stay above it
             SetWindowPos(gL.video, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -947,6 +1456,9 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             LockShow(true);                            // a minute without real input: back to the live lock screen
             Log(L"overlay shown again after idle");
         }
+        return 0;
+    case WM_APP_REDRAW:                                // fresh weather / AI limits
+        if (IsWindowVisible(gL.over) && !gL.fading && !gL.signin) RenderOverlay();
         return 0;
     case WM_APP_INPUT: {                               // real (non-injected) key, click or mouse travel
         if (GetTickCount() - gL.startTick < 1500) return 0;   // ignore the tail of Win+L itself
@@ -1007,6 +1519,8 @@ static void SetupFonts(const std::wstring& profile) {
 
 // The service sets this when the session locks; a standby overlay (started while unlocked) waits on it.
 static std::wstring LockEventName(DWORD sess) { return L"Global\\LiveWallLock" + std::to_wstring(sess); }
+// ...and this one when it has new widget data (Claude limits) for the overlay to redraw.
+static std::wstring RedrawEventName(DWORD sess) { return L"Global\\LiveWallRedraw" + std::to_wstring(sess); }
 
 // The lock. A parked overlay is already on screen with the video loaded, so press play FIRST: Windows stalls
 // window calls on this desktop for ~1.6 s during the lock transition, so raising above the sign-in UI comes after.
@@ -1015,6 +1529,7 @@ static void Activate() {
     gL.shown = true;
     gL.player.Set(!gL.displayOff && !OnBatteryOrSaver(gL.pob));
     Log(L"lock: play");
+    WeatherRefresh();
     LockShow(true);
     Log(L"lock: raised above sign-in");
     gL.player.Reload();          // only if the video was never loaded
@@ -1041,7 +1556,7 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     // video: dropping an owner to non-topmost drags its owned windows down too, and the fade layer must stay above LogonUI
     RegisterPowerSettingNotification(gL.video, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     RegisterPowerSettingNotification(gL.video, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
-    if (frame != L"-") gL.player.SetPoster(frame);   // same picture Windows already shows: no flash, no black
+    if (frame != L"-") { gL.player.SetPoster(frame); LoadDepth(MaskFor(frame), m.right - m.left, m.bottom - m.top); }   // still + building mask
     if (!standby) ShowWindow(gL.video, SW_SHOWNOACTIVATE);   // standby stays hidden: UAC prompts use this desktop too
     if (preview) SetForegroundWindow(gL.video);
 
@@ -1062,10 +1577,18 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
         Activate();
     }
 
+    HANDLE redraw = preview ? nullptr : CreateEventW(nullptr, FALSE, FALSE, RedrawEventName(sess).c_str());   // service: new widget data
     MSG msg;
     for (;;) {
-        DWORD r = MsgWaitForMultipleObjects(lockEvt ? 1 : 0, &lockEvt, FALSE, INFINITE, QS_ALLINPUT);
-        if (lockEvt && r == WAIT_OBJECT_0) { CloseHandle(lockEvt); lockEvt = nullptr; Activate(); continue; }
+        HANDLE hs[2]; DWORD nh = 0;
+        if (lockEvt) hs[nh++] = lockEvt;
+        if (redraw) hs[nh++] = redraw;
+        DWORD r = MsgWaitForMultipleObjects(nh, hs, FALSE, INFINITE, QS_ALLINPUT);
+        if (r < WAIT_OBJECT_0 + nh) {
+            if (hs[r - WAIT_OBJECT_0] == lockEvt) { CloseHandle(lockEvt); lockEvt = nullptr; Activate(); }
+            else PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
+            continue;
+        }
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) { gL.player.Close(); return 0; }
             TranslateMessage(&msg); DispatchMessageW(&msg);
@@ -1149,10 +1672,12 @@ static void SetLockImage(const std::wstring& video) {
     std::wstring img = PublicDir() + L"\\lock" + std::to_wstring(n) + L".jpg";
     if (!SaveFirstFrame(video, img)) return;
     std::wstring old = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockImage");
-    if (!old.empty() && old != img) DeleteFileW(old.c_str());
+    if (!old.empty() && old != img) { DeleteFileW(old.c_str()); DeleteFileW(MaskFor(old).c_str()); }
     auto put = [](const wchar_t* key, const wchar_t* name, const std::wstring& v) {
         RegSetKeyValueW(HKEY_LOCAL_MACHINE, key, name, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2)); };
     put(HKLM_KEY, L"LockImage", img);
+    MakeDepthMask(video, MaskFor(img));   // clock behind the buildings (only if the camera doesn't move)
+    put(HKLM_KEY, L"DepthTried", img + DEPTH_VER);
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"FrameN", REG_DWORD, &n, 4);
     if (RegStr(HKEY_LOCAL_MACHINE, CSP_KEY, L"LockScreenImagePath") != NO_PICTURE) put(CSP_KEY, L"LockScreenImagePath", img);
     put(CSP_KEY, L"LockScreenImageUrl", img);
@@ -1175,6 +1700,19 @@ static void SeeThrough(bool on) {
     Log(L"svc: lock screen %ls", on ? L"see-through (video behind sign-in)" : L"still picture");
 }
 
+// Claude usage for the lock widgets: cswap reads the user's own logins, so it runs as the user (~0.3 s).
+// Refreshed when the overlay is parked (unlock) and again at each lock; the overlay is told to redraw.
+static void UpdateAiRows(HANDLE ut, DWORD sess) {
+    wchar_t prof[MAX_PATH]; DWORD pl = MAX_PATH;
+    if (!GetUserProfileDirectoryW(ut, prof, &pl)) return;
+    std::wstring exe = std::wstring(prof) + L"\\.local\\bin\\cswap.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    std::wstring rows = AiRowsFromCswap(RunCapture(ut, L"\"" + exe + L"\" list --json"));
+    if (rows.empty()) return;
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"AIRows", REG_SZ, rows.c_str(), DWORD((rows.size() + 1) * 2));
+    if (HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, RedrawEventName(sess).c_str())) { SetEvent(e); CloseHandle(e); }
+}
+
 // AllowLockScreen=0: at Win+L Windows goes straight to the sign-in screen (which our overlay covers) instead of
 // starting LockApp, which otherwise respawns ~20 times while we kill it. Windows resets it at sign-in.
 static void SkipLockApp(DWORD sess, bool skip) {
@@ -1190,6 +1728,7 @@ static void PrepareFromUser(HANDLE ut) {
     BYTE tub[256]; DWORD len; LPWSTR sidStr = nullptr;
     if (!GetTokenInformation(ut, TokenUser, tub, sizeof tub, &len) || !ConvertSidToStringSidW(((TOKEN_USER*)tub)->User.Sid, &sidStr)) return;
     std::wstring key = std::wstring(sidStr) + L"\\" + APP_KEY;
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserSid", REG_SZ, sidStr, DWORD((wcslen(sidStr) + 1) * 2));   // lock widgets read the user's Pulse values
     LocalFree(sidStr);
     DWORD enabled = RegDw(HKEY_USERS, key, L"LockEnabled", 1);
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", REG_DWORD, &enabled, 4);
@@ -1201,6 +1740,11 @@ static void PrepareFromUser(HANDLE ut) {
     if (video.empty()) return;
     std::wstring img = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockImage");
     if (changed || img.empty() || GetFileAttributesW(img.c_str()) == INVALID_FILE_ATTRIBUTES) SetLockImage(video);
+    else if (RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"DepthTried") != img + DEPTH_VER) {   // no mask yet, or made by an older method
+        MakeDepthMask(video, MaskFor(img));
+        std::wstring t = img + DEPTH_VER;
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"DepthTried", REG_SZ, t.c_str(), DWORD((t.size() + 1) * 2));
+    }
     DWORD pob = RegDw(HKEY_USERS, key, L"PauseOnBattery", 1), defDesk = RegDw(HKEY_USERS, key, L"LockDesktopDefault", 0);
     wchar_t prof[MAX_PATH]; DWORD pl = MAX_PATH; if (!GetUserProfileDirectoryW(ut, prof, &pl)) prof[0] = 0;
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Video", REG_SZ, video.c_str(), DWORD((video.size() + 1) * 2));
@@ -1253,7 +1797,7 @@ static DWORD WINAPI LaunchOverlay(LPVOID p) {
     KillOverlay(sess);
     HANDLE ut = nullptr;
     bool user = WTSQueryUserToken(sess, &ut);
-    if (user) { PrepareFromUser(ut); CloseHandle(ut); }
+    if (user) { PrepareFromUser(ut); if (standby) UpdateAiRows(ut, sess); CloseHandle(ut); }
     std::wstring video = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Video");
     if (!RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1) || video.empty() || GetFileAttributesW(video.c_str()) == INVALID_FILE_ATTRIBUTES) {
         Log(L"svc: live lock screen off or no video cached: leaving Windows' own"); SeeThrough(false); SkipLockApp(sess, false); return 0;
@@ -1293,6 +1837,10 @@ static DWORD WINAPI SvcHandler(DWORD ctrl, DWORD type, LPVOID data, LPVOID) {
         switch (type) {
         case WTS_SESSION_LOCK:   // with AllowLockScreen=0 LockApp still starts once in the background; killing it made Windows
             if (!SignalLock(sess)) Launch(sess, false);   // switch desktops for ~0.5 s (black), so a parked overlay leaves it alone
+            CloseHandle(CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {   // fresh Claude limits for the widgets
+                DWORD s = DWORD((UINT_PTR)p); HANDLE t = nullptr;
+                if (WTSQueryUserToken(s, &t)) { UpdateAiRows(t, s); CloseHandle(t); }
+                return 0; }, (LPVOID)(UINT_PTR)sess, 0, nullptr));
             break;
         case WTS_CONSOLE_CONNECT:   // e.g. the sign-in screen after a sign-out
             if (WTSQueryUserToken(sess, &ut)) CloseHandle(ut); else Launch(sess, false);
@@ -1392,11 +1940,17 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         if (a1 == L"--bench") { bp.Open(h, argv[2]); bp.Set(true); } else { bq.Open(h, argv[2]); bq.Set(true); }
         SetTimer(nullptr, 0, 20000, [](HWND, UINT, UINT_PTR, DWORD) { PostQuitMessage(0); });
         MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
-    } else if (a1 == L"--render" && argc >= 4) {   // diagnostics: livewall --render <frame.jpg> <out.png>
+    } else if (a1 == L"--render" && argc >= 4) {   // diagnostics: livewall --render <frame.jpg> <out.png> [mask.png]
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         SetupFonts(L"");
         RECT m = PrimaryRect(); Dib out(m.right - m.left, m.bottom - m.top);
+        LoadDepth(argc > 4 ? argv[4] : MaskFor(argv[2]), out.w, out.h);
+        if (WeatherStale()) WeatherFetch();
+        wchar_t prof[MAX_PATH]; ExpandEnvironmentStringsW(L"%USERPROFILE%", prof, MAX_PATH);
+        gAILocal = AiRowsFromCswap(RunCapture(nullptr, L"\"" + std::wstring(prof) + L"\\.local\\bin\\cswap.exe\" list --json"));
+        LARGE_INTEGER q0, q1, qf; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
         DrawOverlay(out);
+        QueryPerformanceCounter(&q1); Log(L"render: DrawOverlay %.1f ms", (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart);
         Gdiplus::Bitmap bg(argv[2]); Gdiplus::Bitmap ov(out.w, out.h, out.w * 4, PixelFormat32bppPARGB, (BYTE*)out.px);
         Gdiplus::Bitmap res(out.w, out.h, PixelFormat32bppARGB);
         { Gdiplus::Graphics g(&res); g.DrawImage(&bg, 0, 0, out.w, out.h); g.DrawImage(&ov, 0, 0, out.w, out.h); }
@@ -1404,6 +1958,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         Gdiplus::GetImageEncoders(n, sz, ici); for (UINT i = 0; i < n; i++) if (!wcscmp(ici[i].MimeType, L"image/png")) png = ici[i].Clsid;
         rc = res.Save(argv[3], &png, nullptr);
         if (rc) Log(L"render: save status %d, bg status %d", rc, bg.GetLastStatus());
+    } else if (a1 == L"--mask" && argc >= 4) {   // diagnostics: livewall --mask <video> <mask.png> [preview.png]
+        rc = MakeDepthMask(argv[2], argv[3], argc > 4 ? argv[4] : L"") ? 0 : 1;
     } else if (a1 == L"--frame" && argc >= 4) {   // diagnostics: livewall --frame <video> <out.jpg>
         rc = SaveFirstFrame(argv[2], argv[3]) ? 0 : 1;
     } else if (a1 == L"--install" || a1 == L"--uninstall") {
