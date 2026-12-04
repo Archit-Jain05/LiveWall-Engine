@@ -24,6 +24,9 @@
 #include <mfplay.h>
 #include <mfreadwrite.h>
 #include <gdiplus.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <d3d10.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -193,7 +196,10 @@ struct Player : IMFPMediaPlayerCallback {
 
     void STDMETHODCALLTYPE OnMediaPlayerEvent(MFP_EVENT_HEADER* e) override {
         if (FAILED(e->hrEvent)) { Log(L"player event %d failed 0x%08lx", e->eEventType, e->hrEvent); return; }
-        if (e->eEventType != MFP_EVENT_TYPE_POSITION_SET) Log(L"player event %d", e->eEventType);
+        if (e->eEventType == MFP_EVENT_TYPE_MF) {   // which Media Foundation event is behind it
+            auto* m = (MFP_MF_EVENT*)e; HRESULT st = S_OK; if (m->pMFMediaEvent) m->pMFMediaEvent->GetStatus(&st);
+            Log(L"player event 9: MF event %lu status 0x%08lx", (unsigned long)m->MFEventType, st);
+        } else if (e->eEventType != MFP_EVENT_TYPE_POSITION_SET) Log(L"player event %d", e->eEventType);
         switch (e->eEventType) {
         case MFP_EVENT_TYPE_MEDIAITEM_SET:
             ready = true; Fit();
@@ -252,6 +258,147 @@ struct Player : IMFPMediaPlayerCallback {
     void Close() {
         if (mp) { mp->Shutdown(); mp->Release(); mp = nullptr; }
         ready = false;
+    }
+};
+
+// ---------- lock screen video: hardware decode on a D3D11 device, frames presented by us to a flip swap chain ----------
+// MFPlay can't do the lock screen: its EVR renderer (Direct3D 9) loses its output when the lock desktop takes the screen
+// and needs ~5 s and two format renegotiations to come back. D3D11 devices survive desktop switches.
+static const GUID kMF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING = {0x0f81da2c, 0xb537, 0x4672, {0xa8, 0xb2, 0xa6, 0x81, 0xb1, 0x73, 0x07, 0xa3}};
+static const GUID kMF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = {0xa634a91c, 0x822b, 0x41b9, {0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0}};
+
+struct D3DPlayer {
+    HWND hwnd = nullptr;
+    std::wstring path;
+    volatile bool ready = false, wantPlay = false;   // ready: a frame is on screen
+    DWORD pausedAt = 0;
+    Gdiplus::Bitmap* poster = nullptr;
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr; IDXGISwapChain1* sc = nullptr;
+    IMFDXGIDeviceManager* mgr = nullptr; IMFSourceReader* rd = nullptr;
+    HANDLE thread = nullptr, wake = nullptr; volatile bool quit = false;
+    D3D11_BOX crop{};
+    LONGLONG pos = 0;   // last shown frame (100 ns): continue from here after an Unload
+    ULONG frames = 0;
+
+    bool Fail(const wchar_t* what, HRESULT hr) { Log(L"lock video: %ls failed 0x%08lx", what, hr); Close(); return false; }
+    bool Open(HWND h, const std::wstring& file) {
+        Close(); hwnd = h; path = file;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                       nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        if (FAILED(hr)) return Fail(L"D3D11CreateDevice", hr);
+        ID3D10Multithread* mt = nullptr;   // the decoder uses the device from its own threads
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
+        UINT token = 0;
+        if (FAILED(hr = MFCreateDXGIDeviceManager(&token, &mgr)) || FAILED(hr = mgr->ResetDevice(dev, token))) return Fail(L"device manager", hr);
+        IMFAttributes* at = nullptr; MFCreateAttributes(&at, 3);
+        at->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mgr);
+        at->SetUINT32(kMF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);   // NV12 -> BGRA on the GPU
+        at->SetUINT32(kMF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        hr = MFCreateSourceReaderFromURL(path.c_str(), at, &rd); at->Release();
+        if (FAILED(hr)) return Fail(L"open", hr);
+        rd->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);       // video only: audio decoding is wasted power
+        rd->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+        IMFMediaType* t = nullptr; MFCreateMediaType(&t);
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_ARGB32);
+        hr = rd->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, t); t->Release();
+        if (FAILED(hr)) return Fail(L"BGRA output", hr);
+        IMFMediaType* cur = nullptr; rd->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur);
+        UINT64 fs = 0; cur->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+        UINT vw = UINT(fs >> 32), vh = UINT(fs);
+        MFVideoArea area; UINT32 asz;   // decoders pad 1080 to 1088: use only the real picture
+        if (SUCCEEDED(cur->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&area, sizeof area, &asz)) && area.Area.cy > 0) { vw = area.Area.cx; vh = area.Area.cy; }
+        cur->Release();
+        RECT rc; GetClientRect(hwnd, &rc);   // crop to fill (like the "Fill" wallpaper mode); DXGI stretches the rest
+        double va = double(vw) / vh, wa = double(rc.right) / std::max(1L, rc.bottom);
+        UINT cw = vw, ch = vh;
+        if (va > wa) cw = UINT(vh * wa + 0.5); else ch = UINT(vw / wa + 0.5);
+        crop = {(vw - cw) / 2, (vh - ch) / 2, 0, (vw - cw) / 2 + cw, (vh - ch) / 2 + ch, 1};
+        IDXGIDevice* dd = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
+        dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dd); dd->GetAdapter(&ad); ad->GetParent(__uuidof(IDXGIFactory2), (void**)&fac);
+        DXGI_SWAP_CHAIN_DESC1 d{}; d.Width = cw; d.Height = ch; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2; d.Scaling = DXGI_SCALING_STRETCH;
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        hr = fac ? fac->CreateSwapChainForHwnd(dev, hwnd, &d, nullptr, nullptr, &sc) : E_FAIL;
+        if (fac) fac->Release(); if (ad) ad->Release(); if (dd) dd->Release();
+        if (FAILED(hr)) return Fail(L"swap chain", hr);
+        if (pos) { PROPVARIANT v; PropVariantInit(&v); v.vt = VT_I8; v.hVal.QuadPart = pos; rd->SetCurrentPosition(GUID_NULL, v); }
+        quit = false; wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        thread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD { ((D3DPlayer*)p)->Run(); return 0; }, this, 0, nullptr);
+        Log(L"lock video: %ux%u, crop %ux%u, D3D11", vw, vh, cw, ch);
+        return true;
+    }
+    // Decode thread: shows the first frame, then sleeps on 'wake' while paused (no CPU, no decoding).
+    // While playing, each frame is shown at its own timestamp.
+    void Run() {
+        LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+        LONGLONG base = 0; bool running = false;
+        while (!quit) {
+            if (ready && !wantPlay) { running = false; WaitForSingleObject(wake, INFINITE); continue; }
+            DWORD si = 0, flags = 0; LONGLONG ts = 0; IMFSample* s = nullptr;
+            HRESULT hr = rd->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &si, &flags, &ts, &s);
+            if (FAILED(hr)) { Log(L"lock video: ReadSample 0x%08lx", hr); WaitForSingleObject(wake, 1000); continue; }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {   // loop
+                PROPVARIANT v; PropVariantInit(&v); v.vt = VT_I8; v.hVal.QuadPart = 0; rd->SetCurrentPosition(GUID_NULL, v);
+                running = false; continue;
+            }
+            if (!s) continue;
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            LONGLONG at = ts * f.QuadPart / 10000000;
+            if (!running) { base = now.QuadPart - at; running = true; }
+            LONGLONG wait = (base + at - now.QuadPart) * 1000 / f.QuadPart;
+            if (wait > 0) WaitForSingleObject(wake, DWORD(std::min(wait, 1000LL)));   // a pause/stop cuts it short
+            pos = ts; Show(s); s->Release();
+        }
+    }
+    void Show(IMFSample* s) {
+        IMFMediaBuffer* b = nullptr; IMFDXGIBuffer* db = nullptr; ID3D11Texture2D* tex = nullptr, *bb = nullptr; UINT sub = 0;
+        if (SUCCEEDED(s->GetBufferByIndex(0, &b)) && SUCCEEDED(b->QueryInterface(__uuidof(IMFDXGIBuffer), (void**)&db)) &&
+            SUCCEEDED(db->GetResource(__uuidof(ID3D11Texture2D), (void**)&tex)) && SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) {
+            db->GetSubresourceIndex(&sub);
+            ctx->CopySubresourceRegion(bb, 0, 0, 0, 0, tex, sub, &crop);
+            HRESULT hr = sc->Present(1, 0);
+            ready = true;
+            if (++frames <= 3 || frames % 300 == 0) Log(L"lock video: frame %lu at %lld ms presented (0x%08lx)", frames, pos / 10000, hr);
+        }
+        if (bb) bb->Release(); if (tex) tex->Release(); if (db) db->Release(); if (b) b->Release();
+    }
+    void Set(bool play) {
+        if (play) pausedAt = 0; else if (!pausedAt) pausedAt = GetTickCount();
+        if (play == wantPlay) return;
+        wantPlay = play;
+        if (wake) SetEvent(wake);
+    }
+    void Close() {
+        if (thread) {
+            quit = true; SetEvent(wake);
+            if (WaitForSingleObject(thread, 3000) != WAIT_OBJECT_0) { Log(L"lock video: decode thread stuck, leaking it"); thread = nullptr; return; }
+            CloseHandle(thread); thread = nullptr;
+        }
+        if (wake) { CloseHandle(wake); wake = nullptr; }
+        if (rd) { rd->Release(); rd = nullptr; }
+        if (sc) { sc->Release(); sc = nullptr; }
+        if (mgr) { mgr->Release(); mgr = nullptr; }
+        if (ctx) { ctx->Release(); ctx = nullptr; }
+        if (dev) { dev->Release(); dev = nullptr; }
+        ready = false;
+    }
+    void Unload() {   // display off: free decoder + GPU memory; the window keeps the last frame
+        if (!dev) return;
+        Close();
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
+        Log(L"lock video: unloaded (resume at %lld ms)", pos / 10000);
+    }
+    void Reload() { if (!dev && !path.empty()) Open(hwnd, path); }
+    void SetPoster(const std::wstring& jpg) {
+        delete poster; poster = nullptr;
+        if (jpg.empty()) return;
+        poster = Gdiplus::Bitmap::FromFile(jpg.c_str());
+        if (poster && poster->GetLastStatus() != Gdiplus::Ok) { delete poster; poster = nullptr; }
+    }
+    void Paint(HWND h) {   // until the first frame: the still (same picture); after that the swap chain owns the window
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        if (!ready && poster) { RECT rc; GetClientRect(h, &rc); DrawFill(dc, poster, rc); }
+        EndPaint(h, &ps);
     }
 };
 
@@ -542,7 +689,7 @@ static bool FontExists(const wchar_t* face) {
 
 struct Lock {
     HWND video = nullptr, over = nullptr;
-    Player player;
+    D3DPlayer player;
     RECT mon{};
     bool preview = false, pob = false, shown = true, displayOff = false, signin = false, fading = false, fadeIn = false;
     DWORD inputAt = 0, startTick = 0, fadeAt = 0;
@@ -710,7 +857,7 @@ static void LockShow(bool show) {
     gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(gL.pob));
 }
 
-enum { T_MINUTE = 10, T_INPUT = 11, T_DUMP = 12, T_FADE = 13, WM_APP_INPUT = WM_APP + 7 };
+enum { T_MINUTE = 10, T_INPUT = 11, T_DUMP = 12, T_FADE = 13, T_PROBE = 14, WM_APP_INPUT = WM_APP + 7 };
 
 // Cross-fades between the curtain (video + clock above everything) and the sign-in screen. The overlay window takes a
 // frozen copy of the current frame with the clock on it, so it can fade over LogonUI while the live video sits behind it.
@@ -726,6 +873,14 @@ static bool Snapshot(Dib& out) {
         out.px[i] = 0xFF000000u | ch(16) | ch(8) | ch(0);
     }
     return true;
+}
+// Diagnostics: when does a new picture actually reach the video window after the lock? (hash of a DWM copy)
+static uint32_t FrameHash() {
+    static Dib* d = new Dib(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
+    if (!PrintWindow(gL.video, d->dc, 2)) return 0;
+    uint32_t hsh = 2166136261u; size_t n = size_t(d->w) * d->h;
+    for (size_t i = 0; i < n; i += 4099) hsh = (hsh ^ d->px[i]) * 16777619u;
+    return hsh;
 }
 static void StartFade(bool in) {
     gL.fading = true; gL.fadeIn = in; gL.fadeAt = GetTickCount();
@@ -779,6 +934,13 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_TIMER:
         if (w == T_DUMP) { KillTimer(h, T_DUMP); DumpWindows(L"after 3s"); return 0; }
+        if (w == T_PROBE) {
+            static uint32_t last; DWORD el = GetTickCount() - gL.startTick;
+            uint32_t hsh = FrameHash();
+            if (hsh != last) { Log(L"probe: video window picture changed at +%lu ms", el); last = hsh; }
+            if (el > 8000) KillTimer(h, T_PROBE);
+            return 0;
+        }
         if (w == T_FADE) {
             DWORD el = GetTickCount() - gL.fadeAt;
             double t = std::min(1.0, el / 250.0); t = t * t * (3 - 2 * t);   // 250 ms, eased
@@ -895,7 +1057,7 @@ static void Activate() {
     SetWindowsHookExW(WH_KEYBOARD_LL, KbHook, hi, 0);
     SetWindowsHookExW(WH_MOUSE_LL, MsHook, hi, 0);
     SetTimer(gL.video, T_INPUT, 400, nullptr);
-    if (!gL.preview) { SetTimer(gL.video, T_DUMP, 3000, nullptr); DumpWindows(L"start"); }
+    if (!gL.preview) { SetTimer(gL.video, T_DUMP, 3000, nullptr); SetTimer(gL.video, T_PROBE, 200, nullptr); DumpWindows(L"start"); }
     Log(L"lock overlay up (preview=%d)", gL.preview);
 }
 
@@ -908,11 +1070,9 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = LockProc; wc.lpszClassName = L"LiveWallLock";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
-    DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    if (!preview) ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;   // click-through: input reaches the real lock screen
-    RECT m = gL.mon;
-    gL.video = CreateWindowExW(ex, L"LiveWallLock", L"", WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hi, nullptr);
-    if (!preview) SetLayeredWindowAttributes(gL.video, 0, 255, LWA_ALPHA);
+    RECT m = gL.mon;   // video window: not layered (a D3D flip swap chain can't present into a layered window)
+    gL.video = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"LiveWallLock", L"", WS_POPUP,
+                               m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hi, nullptr);
     gL.over = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"LiveWallLock", L"",
                               WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hi, nullptr);   // not owned by the
     // video: dropping an owner to non-topmost drags its owned windows down too, and the fade layer must stay above LogonUI
@@ -1257,12 +1417,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         StartServiceCtrlDispatcherW(t);
     } else if (a1 == L"--lockscreen" && argc >= 6) {
         rc = RunLock(hi, argv[2], argv[3][0] == L'1', argv[4], argv[5], argc > 6 && !wcscmp(argv[6], L"--preview"), argc > 6 && !wcscmp(argv[6], L"--standby"));
-    } else if (a1 == L"--bench" && argc >= 3) {   // diagnostics: play full-screen at the bottom of the z-order
+    } else if ((a1 == L"--bench" || a1 == L"--bench3d") && argc >= 3) {   // diagnostics: play 20 s full-screen at the bottom (MFPlay / D3D11 player)
         WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"LWBench"; RegisterClassW(&wc);
         RECT m = PrimaryRect();
         HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"LWBench", L"", WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hi, nullptr);
         SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        static Player bp; bp.Open(h, argv[2]); bp.Set(true);
+        static Player bp; static D3DPlayer bq;
+        if (a1 == L"--bench") { bp.Open(h, argv[2]); bp.Set(true); } else { bq.Open(h, argv[2]); bq.Set(true); }
         SetTimer(nullptr, 0, 20000, [](HWND, UINT, UINT_PTR, DWORD) { PostQuitMessage(0); });
         MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
     } else if (a1 == L"--render" && argc >= 4) {   // diagnostics: livewall --render <frame.jpg> <out.png>
