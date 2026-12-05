@@ -1,0 +1,369 @@
+<Window x:Class="LiveWallSettings.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:LiveWallSettings"
+        Title="LiveWall" Width="1080" Height="760" MinWidth="860" MinHeight="560"
+        WindowStartupLocation="CenterScreen" Icon="livewall.ico">
+
+    <Window.Resources>
+        <!-- A 16:9 preview of the lock screen as it will look (rendered by livewall.exe from the current settings) -->
+        <Style x:Key="PreviewBox" TargetType="Border">
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+            <Setter Property="Background" Value="#FF101014" />
+            <Setter Property="MaxWidth" Value="640" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="Margin" Value="0,0,0,6" />
+        </Style>
+        <!-- Navigation entries like Windows Settings: a soft highlight and a short accent bar on the chosen one -->
+        <Style x:Key="NavItem" TargetType="ListBoxItem">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="Bg" CornerRadius="6" Margin="0,2" Padding="12,3" Background="Transparent">
+                            <Grid>
+                                <Border x:Name="Bar" Width="3" Height="16" CornerRadius="1.5" HorizontalAlignment="Left" Margin="-12,0,0,0"
+                                        Background="{DynamicResource AccentFillColorDefaultBrush}" Visibility="Collapsed" />
+                                <ContentPresenter />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                <Setter TargetName="Bar" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="250" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Navigation -->
+        <DockPanel Grid.Column="0" Margin="14,14,6,14">
+            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="10,4,0,22">
+                <Image Source="livewall.ico" Width="30" Height="30" />
+                <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+                    <TextBlock Text="LiveWall" FontSize="18" FontWeight="SemiBold" />
+                    <TextBlock Text="Live wallpaper" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+            </StackPanel>
+            <ListBox x:Name="Nav" SelectionChanged="Nav_SelectionChanged" BorderThickness="0" Background="Transparent" ItemContainerStyle="{StaticResource NavItem}">
+                <ListBoxItem Tag="Desktop" IsSelected="True">
+                    <StackPanel Orientation="Horizontal" Margin="2,6">
+                        <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE7F4;" FontSize="16" Width="30" VerticalAlignment="Center" />
+                        <TextBlock Text="Desktop" FontSize="14" />
+                    </StackPanel>
+                </ListBoxItem>
+                <ListBoxItem Tag="Lock">
+                    <StackPanel Orientation="Horizontal" Margin="2,6">
+                        <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE72E;" FontSize="16" Width="30" VerticalAlignment="Center" />
+                        <TextBlock Text="Lock screen" FontSize="14" />
+                    </StackPanel>
+                </ListBoxItem>
+                <ListBoxItem Tag="Clock">
+                    <StackPanel Orientation="Horizontal" Margin="2,6">
+                        <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE823;" FontSize="16" Width="30" VerticalAlignment="Center" />
+                        <TextBlock Text="Clock" FontSize="14" />
+                    </StackPanel>
+                </ListBoxItem>
+                <ListBoxItem Tag="Widgets">
+                    <StackPanel Orientation="Horizontal" Margin="2,6">
+                        <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE8A9;" FontSize="16" Width="30" VerticalAlignment="Center" />
+                        <TextBlock Text="Widgets" FontSize="14" />
+                    </StackPanel>
+                </ListBoxItem>
+                <ListBoxItem Tag="About">
+                    <StackPanel Orientation="Horizontal" Margin="2,6">
+                        <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE946;" FontSize="16" Width="30" VerticalAlignment="Center" />
+                        <TextBlock Text="About" FontSize="14" />
+                    </StackPanel>
+                </ListBoxItem>
+            </ListBox>
+        </DockPanel>
+
+        <!-- Pages -->
+        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" Padding="24,22,36,28">
+            <Grid MaxWidth="860" HorizontalAlignment="Left">
+
+                <!-- ===================== Desktop ===================== -->
+                <StackPanel x:Name="PageDesktop">
+                    <TextBlock Text="Desktop" Style="{StaticResource PageTitle}" />
+
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE714;" />
+                            <Button DockPanel.Dock="Right" Content="Choose video…" Click="ChooseDesktopVideo_Click" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Wallpaper video" />
+                                <TextBlock x:Name="DesktopVideoName" Style="{StaticResource RowNote}" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <TextBlock Text="Playback" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE83F;" />
+                            <CheckBox x:Name="PauseOnBattery" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Toggle_Click" Unchecked="Toggle_Click" Tag="PauseOnBattery" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Pause on battery" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Stop the video while the laptop is unplugged (desktop and lock screen)." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE737;" />
+                            <CheckBox x:Name="KeepPlaying" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Toggle_Click" Unchecked="Toggle_Click" Tag="KeepPlaying" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Keep playing when windows cover the desktop" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Off saves power: the video pauses while it can't be seen and resumes instantly." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE821;" />
+                            <CheckBox x:Name="WorkMode" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Toggle_Click" Unchecked="Toggle_Click" Tag="WorkMode" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Work mode" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Unload the videos and free all their memory, until you turn this off." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <TextBlock Text="Startup" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE7E8;" />
+                            <CheckBox x:Name="StartWithWindows" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="StartWithWindows_Click" Unchecked="StartWithWindows_Click" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Start with Windows" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Play the wallpaper as soon as you sign in." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- ===================== Lock screen ===================== -->
+                <StackPanel x:Name="PageLock" Visibility="Collapsed">
+                    <TextBlock Text="Lock screen" Style="{StaticResource PageTitle}" />
+                    <Border Style="{StaticResource PreviewBox}">
+                        <Grid>
+                            <Image x:Name="PreviewLock" Stretch="Uniform" />
+                            <TextBlock x:Name="PreviewLockNote" Text="Preparing preview…" Foreground="#99FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                    <StackPanel Orientation="Horizontal" Margin="0,4,0,8">
+                        <Button Content="Show on the lock screen" Click="PreviewLock_Click" />
+                        <TextBlock Text="Opens the real lock screen with your settings; press any key to close it." Style="{StaticResource RowNote}" VerticalAlignment="Center" Margin="12,0,0,0" />
+                    </StackPanel>
+
+                    <TextBlock Text="Video" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE72E;" />
+                            <CheckBox x:Name="LockEnabled" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Toggle_Click" Unchecked="Toggle_Click" Tag="LockEnabled" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Live lock screen" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Play a video on the lock screen and the sign-in screen, with the clock and widgets." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE714;" />
+                            <Button DockPanel.Dock="Right" Content="Choose video…" Click="ChooseLockVideo_Click" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Lock screen video" />
+                                <TextBlock x:Name="LockVideoName" Style="{StaticResource RowNote}" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE81E;" />
+                            <CheckBox x:Name="DepthEffect" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Toggle_Click" Unchecked="Toggle_Click" Tag="DepthEffect" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Depth effect" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Put the clock behind buildings and hills. Works best on videos with open sky." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <TextBlock Text="Service" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE90F;" />
+                            <Button x:Name="ServiceButton" DockPanel.Dock="Right" Click="Service_Click" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Lock screen service" />
+                                <TextBlock x:Name="ServiceNote" Style="{StaticResource RowNote}" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- ===================== Clock ===================== -->
+                <StackPanel x:Name="PageClock" Visibility="Collapsed">
+                    <TextBlock Text="Clock" Style="{StaticResource PageTitle}" />
+                    <Border Style="{StaticResource PreviewBox}">
+                        <Grid>
+                            <Image x:Name="PreviewClock" Stretch="Uniform" />
+                            <TextBlock x:Name="PreviewClockNote" Text="Preparing preview…" Foreground="#99FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+
+                    <TextBlock Text="Style" Style="{StaticResource SectionTitle}" />
+                    <WrapPanel x:Name="StyleCards" />
+
+                    <TextBlock Text="Colour" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <RadioButton x:Name="ColorAuto" GroupName="Color" Content="Match the wallpaper" Checked="Color_Click" Margin="0,2" />
+                            <TextBlock Text="Picks the wallpaper's main colour: dark on bright scenes, light on dark ones." Style="{StaticResource RowNote}" Margin="28,0,0,8" />
+                            <RadioButton x:Name="ColorWhite" GroupName="Color" Content="White" Checked="Color_Click" Margin="0,2" />
+                            <RadioButton x:Name="ColorBlack" GroupName="Color" Content="Black" Checked="Color_Click" Margin="0,2" />
+                            <StackPanel Orientation="Horizontal" Margin="0,2">
+                                <RadioButton x:Name="ColorCustom" GroupName="Color" Content="Custom" Checked="Color_Click" VerticalAlignment="Center" />
+                                <Button x:Name="CustomSwatch" Width="34" Height="26" Margin="14,0,0,0" Padding="3" Click="PickColor_Click" ToolTip="Pick a colour">
+                                    <Border x:Name="SwatchFill" CornerRadius="3" Width="24" Height="16" />
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <TextBlock Text="12 or 24-hour time follows your Windows clock setting." Style="{StaticResource RowNote}" Margin="2,10,0,0" />
+                </StackPanel>
+
+                <!-- ===================== Widgets ===================== -->
+                <StackPanel x:Name="PageWidgets" Visibility="Collapsed">
+                    <TextBlock Text="Widgets" Style="{StaticResource PageTitle}" />
+                    <Border Style="{StaticResource PreviewBox}">
+                        <Grid>
+                            <Image x:Name="PreviewWidgets" Stretch="Uniform" />
+                            <TextBlock x:Name="PreviewWidgetsNote" Text="Preparing preview…" Foreground="#99FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+
+                    <TextBlock Text="Position" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8A0;" />
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <RadioButton x:Name="SideLeft" GroupName="Side" Content="Left" Checked="Side_Click" Margin="0,0,16,0" />
+                                <RadioButton x:Name="SideRight" GroupName="Side" Content="Right" Checked="Side_Click" />
+                            </StackPanel>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Side of the screen" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="When the column is full, the rest continue in a second column beside it." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <TextBlock Text="Widgets and their order" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="Turn widgets on or off, and drag them (or use the arrows) to set the order from the top." Style="{StaticResource RowNote}" Margin="2,-4,0,10" />
+                    <ItemsControl x:Name="WidgetList">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate DataType="{x:Type local:Widget}">
+                                <Border Style="{StaticResource Card}" Padding="10,10,16,10" AllowDrop="True" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                                        PreviewMouseLeftButtonDown="Row_MouseDown" MouseMove="Row_MouseMove" Drop="Row_Drop" DragOver="Row_DragOver">
+                                    <DockPanel>
+                                        <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE76F;" FontSize="14" Cursor="SizeAll" VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource TextFillColorTertiaryBrush}" Margin="2,0,12,0" ToolTip="Drag to reorder" />
+                                        <TextBlock Style="{StaticResource RowIcon}" Text="{Binding Glyph}" />
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button Style="{StaticResource IconButton}" Content="&#xE70E;" ToolTip="Move up" Click="MoveUp_Click" />
+                                            <Button Style="{StaticResource IconButton}" Content="&#xE70D;" ToolTip="Move down" Click="MoveDown_Click" Margin="4,0,18,0" />
+                                            <CheckBox Style="{StaticResource Switch}" IsChecked="{Binding Shown}" AutomationProperties.Name="{Binding Name}" />
+                                        </StackPanel>
+                                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                            <TextBlock Style="{StaticResource RowTitle}" Text="{Binding Name}" />
+                                            <TextBlock Style="{StaticResource RowNote}" Text="{Binding Description}" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <TextBlock Text="GitHub" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE943;" />
+                            <TextBox x:Name="GitHubUser" DockPanel.Dock="Right" Width="220" VerticalAlignment="Center" LostFocus="GitHubUser_LostFocus" KeyDown="GitHubUser_KeyDown" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="GitHub username" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Public contributions only; refreshed every hour." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <TextBlock Text="Image" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <Border DockPanel.Dock="Left" Width="72" Height="72" CornerRadius="12" Margin="0,0,16,0" Background="{DynamicResource SubtleFillColorSecondaryBrush}" ClipToBounds="True">
+                                <Image x:Name="WidgetImageThumb" Stretch="UniformToFill" />
+                            </Border>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="AdjustImage" Content="Adjust…" Click="AdjustImage_Click" Margin="0,0,8,0" />
+                                <Button Content="Choose image…" Click="ChooseImage_Click" />
+                            </StackPanel>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Image widget" />
+                                <TextBlock x:Name="WidgetImageNote" Style="{StaticResource RowNote}" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- ===================== About ===================== -->
+                <StackPanel x:Name="PageAbout" Visibility="Collapsed">
+                    <TextBlock Text="About" Style="{StaticResource PageTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <Image Source="livewall.ico" Width="48" Height="48" Margin="0,0,16,0" />
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="LiveWall" FontSize="18" FontWeight="SemiBold" />
+                                <TextBlock x:Name="VersionText" Style="{StaticResource RowNote}" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="A battery-first live wallpaper for the desktop and the lock screen." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE72C;" />
+                            <Button DockPanel.Dock="Right" Content="Restart" Click="Restart_Click" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Restart the wallpaper" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Restarts the desktop player if something looks stuck." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8E5;" />
+                            <Button DockPanel.Dock="Right" Content="Open log" Click="OpenLog_Click" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Log file" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="What the desktop player did, for troubleshooting." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                </StackPanel>
+
+            </Grid>
+        </ScrollViewer>
+    </Grid>
+</Window>
