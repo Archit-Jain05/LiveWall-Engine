@@ -563,7 +563,7 @@ static NOTIFYICONDATAW gNid{};
 static UINT WM_TASKBARCREATED;
 static bool gManualPause, gLocked, gDisplayOff, gCovered;
 enum { WM_TRAY = WM_APP + 1, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4 };
-enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
+enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_KEEP, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
 
 // The desktop counts as covered when none of a grid of points over the work area hits it.
 // Handles maximised, full-screen and snapped layouts alike; ~24 cheap hit-tests every 2 s.
@@ -583,7 +583,8 @@ static bool DesktopCovered() {
 static const wchar_t* gTrigger = L"start";   // what noticed the change (log only)
 static void Update() {
     bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
-    bool play = !gManualPause && !gLocked && !gDisplayOff && !gCovered && !OnBatteryOrSaver(pob);
+    bool keep = RegDw(HKEY_CURRENT_USER, APP_KEY, L"KeepPlaying", 0);   // "Keep playing when covered" (costs a little battery)
+    bool play = !gManualPause && !gLocked && !gDisplayOff && (!gCovered || keep) && !OnBatteryOrSaver(pob);
     if (play != gDesk.wantPlay) {
         Log(L"desktop %ls via %ls (covered=%d locked=%d displayOff=%d manual=%d)", play ? L"play" : L"pause", gTrigger, gCovered, gLocked, gDisplayOff, gManualPause);
         if (!play) SetTimer(gMsg, T_TRIM, 3000, nullptr);
@@ -704,6 +705,8 @@ static void ShowMenu(HWND h) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (gManualPause ? MF_CHECKED : 0), C_PAUSE, L"Pause");
     AppendMenuW(m, MF_STRING | (pob ? MF_CHECKED : 0), C_BATTERY, L"Pause on battery");
+    bool keep = RegDw(HKEY_CURRENT_USER, APP_KEY, L"KeepPlaying", 0);
+    AppendMenuW(m, MF_STRING | (keep ? MF_CHECKED : 0), C_KEEP, L"Keep playing when covered");
     AppendMenuW(m, MF_STRING | (autostart ? MF_CHECKED : 0), C_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, C_PREVIEW, L"Preview lock screen");
@@ -721,6 +724,7 @@ static void ShowMenu(HWND h) {
     case C_LOCKVIDEO: { auto v = PickVideo(h, L"Lock screen video"); if (!v.empty()) SetStr(L"LockVideo", v); break; }
     case C_PAUSE: gManualPause = !gManualPause; Update(); break;
     case C_BATTERY: SetDw(L"PauseOnBattery", !pob); Update(); break;
+    case C_KEEP: SetDw(L"KeepPlaying", !keep); Update(); break;
     case C_AUTOSTART:
         if (autostart) RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall");
         else { std::wstring q = L"\"" + exe + L"\""; RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall", REG_SZ, q.c_str(), DWORD((q.size() + 1) * 2)); }
