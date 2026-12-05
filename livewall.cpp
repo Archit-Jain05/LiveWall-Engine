@@ -1312,7 +1312,6 @@ static void DrawOverlay(Dib& out) {
 
     // ---------- the big clock: tall condensed SF Pro, frosted white, cut by the buildings (depth effect) ----------
     {
-        wchar_t ts[16]; swprintf(ts, 16, L"%d:%02d", st.wHour % 12 ? st.wHour % 12 : 12, st.wMinute);
         const int top = K(112), capH = K(350);
         HFONT probe = MakeFont(gL.faceBold, 1000, gL.fwBold);
         HGDIOBJ o = SelectObject(m.dc, probe);
@@ -1324,11 +1323,22 @@ static void DrawOverlay(Dib& out) {
         // GDI text at this size has rough edges: take the glyph OUTLINES instead (traced at 4x for sub-pixel
         // precision) and fill them with GDI+ anti-aliasing, so the digits are smooth and sharp
         const int SS = 4;
-        HFONT fc = CreateFontW(-em * SS, tm.tmAveCharWidth * em / 1000 * 50 / 100 * SS, 0, 0, gL.fwBold, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+        // Tall digits like iPadOS 26: SF Pro Medium narrowed to 44%, then the vertical strokes (thinned by the narrowing) are
+        // thickened back with a pen that only widens sideways, so every stroke has the same weight. The colon is two
+        // round dots (a narrowed colon would be two ovals), with wider spacing around it.
+        HFONT fc = CreateFontW(-em * SS, tm.tmAveCharWidth * em / 1000 * 44 / 100 * SS, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, gL.faceBold.c_str());
+        wchar_t hh[8], mm[8]; swprintf(hh, 8, L"%d", st.wHour % 12 ? st.wHour % 12 : 12); swprintf(mm, 8, L"%02d", st.wMinute);
+        const float bold = capH * 0.035f, dotD = capH * 0.115f, track = capH * 0.12f, colonGap = dotD + capH * 0.13f;
         m.Clear();
-        o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_CENTER | TA_BASELINE); SetTextCharacterExtra(m.dc, K(6) * SS);
-        BeginPath(m.dc); TextOutW(m.dc, W / 2 * SS, (top + capH) * SS, ts, int(wcslen(ts))); EndPath(m.dc);
+        o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_LEFT | TA_BASELINE); SetTextCharacterExtra(m.dc, int(track * SS));
+        SIZE sh{}, sm{}; GetTextExtentPoint32W(m.dc, hh, int(wcslen(hh)), &sh); GetTextExtentPoint32W(m.dc, mm, 2, &sm);
+        float wh = sh.cx / float(SS) - track, wm = sm.cx / float(SS) - track;   // no tracking after the last digit
+        float x0 = (W - (wh + colonGap + wm)) / 2;
+        BeginPath(m.dc);
+        TextOutW(m.dc, int(x0 * SS), (top + capH) * SS, hh, int(wcslen(hh)));
+        TextOutW(m.dc, int((x0 + wh + colonGap) * SS), (top + capH) * SS, mm, 2);
+        EndPath(m.dc);
         SetTextCharacterExtra(m.dc, 0); SelectObject(m.dc, o); DeleteObject(fc);
         int np = GetPath(m.dc, nullptr, nullptr, 0);
         if (np > 0) {
@@ -1341,10 +1351,23 @@ static void DrawOverlay(Dib& out) {
                         BYTE(ty[i] & PT_CLOSEFIGURE ? PathPointTypeCloseSubpath : 0);
             }
             GraphicsPath path(gp.data(), gt.data(), np, FillModeWinding);
+            SolidBrush wb(Color(255, 255, 255, 255));
+            { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.FillPath(&wb, &path); }
+            GdiFlush();
+            const int r = std::max(1, int(bold / 2 + 0.5));   // sideways only: a running max along each row
+            std::vector<uint8_t> row(W);
+            for (int y = std::max(0, top - K(20)); y < std::min(H, top + capH + K(20)); y++) {
+                uint32_t* p = &m.px[size_t(y) * W];
+                for (int x = 0; x < W; x++) row[x] = uint8_t(p[x] >> 8);
+                for (int x = 0; x < W; x++) {
+                    int v = 0; for (int d = std::max(0, x - r); d <= std::min(W - 1, x + r); d++) v = std::max(v, int(row[d]));
+                    p[x] = 0xFF000000u | uint32_t(v) * 0x010101u;
+                }
+            }
             Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
-            SolidBrush wb(Color(255, 255, 255, 255)); g.FillPath(&wb, &path);
-        }
-        AbortPath(m.dc); GdiFlush();
+            float cx = x0 + wh + colonGap / 2;
+            for (float fy : {0.33f, 0.77f}) g.FillEllipse(&wb, cx - dotD / 2, top + capH * fy - dotD / 2, dotD, dotD);
+        }        AbortPath(m.dc); GdiFlush();
         bool dep = gL.depth.size() == size_t(W) * H && DepthEnabled();
         const int y0 = std::max(0, top - K(30)), y1 = std::min(H, top + capH + K(30)), BH = std::max(0, y1 - y0);
         std::vector<uint8_t> cov(size_t(W) * BH);   // what shows of the digits once the scenery is in front
@@ -1377,7 +1400,7 @@ static void DrawOverlay(Dib& out) {
         }
         for (int y = y0; y < y1; y++) {
             double t = std::clamp((y - top) / double(capH), 0.0, 1.0);
-            int ga = int(150 - 58 * t);   // frosted glass: see-through, brighter at the top
+            int ga = int(165 - 140 * t * t);   // frosted glass: bright at the top, fading into the scene at the bottom
             for (int x = 0; x < W; x++) {
                 int c = cov[size_t(y - y0) * W + x]; if (!c) continue;
                 Blend(out.px[size_t(y) * W + x], 236, 238, 244, c * ga / 255);
