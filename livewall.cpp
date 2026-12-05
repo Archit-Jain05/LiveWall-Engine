@@ -25,7 +25,7 @@
 #include <mfreadwrite.h>
 #include <gdiplus.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_6.h>
 #include <d3d10.h>
 #include <winhttp.h>
 #include <string>
@@ -415,14 +415,23 @@ struct D3DPlayer {
     IMFDXGIDeviceManager* mgr = nullptr; IMFSourceReader* rd = nullptr;
     HANDLE thread = nullptr, wake = nullptr; volatile bool quit = false;
     D3D11_BOX crop{};
+    LONG winW = 0, winH = 0;   // window size the crop was made for
     LONGLONG pos = 0;   // last shown frame (100 ns): continue from here after an Unload
     ULONG frames = 0;
 
-    bool Fail(const wchar_t* what, HRESULT hr) { Log(L"lock video: %ls failed 0x%08lx", what, hr); Close(); return false; }
+    bool Fail(const wchar_t* what, HRESULT hr) { Log(L"video: %ls failed 0x%08lx", what, hr); Close(); return false; }
     bool Open(HWND h, const std::wstring& file) {
         Close(); hwnd = h; path = file;
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                       nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        // Always the minimum-power GPU (Intel on this hybrid laptop), whatever the per-app graphics settings say or
+        // which account runs us (the lock screen runs as SYSTEM): the wallpaper must never wake the NVIDIA card.
+        IDXGIAdapter1* lp = nullptr; IDXGIFactory6* f6 = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), (void**)&f6))) {
+            f6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER, __uuidof(IDXGIAdapter1), (void**)&lp); f6->Release(); }
+        wchar_t gpu[128] = L"default GPU";
+        if (lp) { DXGI_ADAPTER_DESC1 dd; if (SUCCEEDED(lp->GetDesc1(&dd))) wcsncpy(gpu, dd.Description, 127); }
+        HRESULT hr = D3D11CreateDevice(lp, lp ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                       D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        if (lp) lp->Release();
         if (FAILED(hr)) return Fail(L"D3D11CreateDevice", hr);
         ID3D10Multithread* mt = nullptr;   // the decoder uses the device from its own threads
         if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
@@ -446,7 +455,7 @@ struct D3DPlayer {
         MFVideoArea area; UINT32 asz;   // decoders pad 1080 to 1088: use only the real picture
         if (SUCCEEDED(cur->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&area, sizeof area, &asz)) && area.Area.cy > 0) { vw = area.Area.cx; vh = area.Area.cy; }
         cur->Release();
-        RECT rc; GetClientRect(hwnd, &rc);   // crop to fill (like the "Fill" wallpaper mode); DXGI stretches the rest
+        RECT rc; GetClientRect(hwnd, &rc); winW = rc.right; winH = rc.bottom;   // crop to fill ("Fill" wallpaper mode); DXGI stretches the rest
         double va = double(vw) / vh, wa = double(rc.right) / std::max(1L, rc.bottom);
         UINT cw = vw, ch = vh;
         if (va > wa) cw = UINT(vh * wa + 0.5); else ch = UINT(vw / wa + 0.5);
@@ -463,7 +472,7 @@ struct D3DPlayer {
         if (pos) { PROPVARIANT v; PropVariantInit(&v); v.vt = VT_I8; v.hVal.QuadPart = pos; rd->SetCurrentPosition(GUID_NULL, v); }
         quit = false; wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         thread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD { ((D3DPlayer*)p)->Run(); return 0; }, this, 0, nullptr);
-        Log(L"lock video: %ux%u, crop %ux%u, D3D11", vw, vh, cw, ch);
+        Log(L"video: %ux%u, crop %ux%u, D3D11 on %ls", vw, vh, cw, ch, gpu);
         return true;
     }
     // Decode thread: shows the first frame, then sleeps on 'wake' while paused (no CPU, no decoding).
@@ -475,7 +484,7 @@ struct D3DPlayer {
             if (ready && !wantPlay) { running = false; WaitForSingleObject(wake, INFINITE); continue; }
             DWORD si = 0, flags = 0; LONGLONG ts = 0; IMFSample* s = nullptr;
             HRESULT hr = rd->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &si, &flags, &ts, &s);
-            if (FAILED(hr)) { Log(L"lock video: ReadSample 0x%08lx", hr); WaitForSingleObject(wake, 1000); continue; }
+            if (FAILED(hr)) { Log(L"video: ReadSample 0x%08lx", hr); WaitForSingleObject(wake, 1000); continue; }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {   // loop
                 PROPVARIANT v; PropVariantInit(&v); v.vt = VT_I8; v.hVal.QuadPart = 0; rd->SetCurrentPosition(GUID_NULL, v);
                 running = false; continue;
@@ -497,7 +506,7 @@ struct D3DPlayer {
             ctx->CopySubresourceRegion(bb, 0, 0, 0, 0, tex, sub, &crop);
             HRESULT hr = sc->Present(1, 0);
             ready = true;
-            if (!frames++) Log(L"lock video: first frame presented (0x%08lx)", hr);
+            if (!frames++) Log(L"video: first frame presented (0x%08lx)", hr);
         }
         if (bb) bb->Release(); if (tex) tex->Release(); if (db) db->Release(); if (b) b->Release();
     }
@@ -510,7 +519,7 @@ struct D3DPlayer {
     void Close() {
         if (thread) {
             quit = true; SetEvent(wake);
-            if (WaitForSingleObject(thread, 3000) != WAIT_OBJECT_0) { Log(L"lock video: decode thread stuck, leaking it"); thread = nullptr; return; }
+            if (WaitForSingleObject(thread, 3000) != WAIT_OBJECT_0) { Log(L"video: decode thread stuck, leaking it"); thread = nullptr; return; }
             CloseHandle(thread); thread = nullptr;
         }
         if (wake) { CloseHandle(wake); wake = nullptr; }
@@ -525,9 +534,13 @@ struct D3DPlayer {
         if (!dev) return;
         Close();
         SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
-        Log(L"lock video: unloaded (resume at %lld ms)", pos / 10000);
+        Log(L"video: unloaded (resume at %lld ms)", pos / 10000);
     }
     void Reload() { if (!dev && !path.empty()) Open(hwnd, path); }
+    void Fit() {   // window resized (display change): new crop + swap chain, same position
+        RECT rc; if (!dev || !GetClientRect(hwnd, &rc) || (rc.right == winW && rc.bottom == winH)) return;
+        Open(hwnd, path);
+    }
     void SetPoster(const std::wstring& jpg) {
         delete poster; poster = nullptr;
         if (jpg.empty()) return;
@@ -545,7 +558,7 @@ struct D3DPlayer {
 // Desktop wallpaper + tray
 // =====================================================================================
 static HWND gMsg, gHost;
-static Player gDesk;
+static D3DPlayer gDesk;   // D3D11: the old EVR player froze for seconds after its window had been covered
 static NOTIFYICONDATAW gNid{};
 static UINT WM_TASKBARCREATED;
 static bool gManualPause, gLocked, gDisplayOff, gCovered;
@@ -567,11 +580,12 @@ static bool DesktopCovered() {
         }
     return true;
 }
+static const wchar_t* gTrigger = L"start";   // what noticed the change (log only)
 static void Update() {
     bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
     bool play = !gManualPause && !gLocked && !gDisplayOff && !gCovered && !OnBatteryOrSaver(pob);
     if (play != gDesk.wantPlay) {
-        Log(L"desktop %ls (covered=%d locked=%d displayOff=%d manual=%d)", play ? L"play" : L"pause", gCovered, gLocked, gDisplayOff, gManualPause);
+        Log(L"desktop %ls via %ls (covered=%d locked=%d displayOff=%d manual=%d)", play ? L"play" : L"pause", gTrigger, gCovered, gLocked, gDisplayOff, gManualPause);
         if (!play) SetTimer(gMsg, T_TRIM, 3000, nullptr);
     }
     if (play) gDesk.Reload();
@@ -740,6 +754,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == T_SOON || w == T_LATE) KillTimer(h, UINT_PTR(w));
+        gTrigger = w == T_CHECK ? L"poll" : L"window event";
         bool c = DesktopCovered();
         if (c != gCovered) { gCovered = c; Update(); }
         return 0; }
