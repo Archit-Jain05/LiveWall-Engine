@@ -163,7 +163,7 @@ static bool SavePng(Gdiplus::Bitmap& b, const std::wstring& path) {
 }
 
 static void BoxBlur(std::vector<uint8_t>& a, int w, int h, int r);
-static const wchar_t* DEPTH_VER = L"|2";   // bump when the mask method changes: existing masks are rebuilt
+static const wchar_t* DEPTH_VER = L"|4";   // bump when the mask method changes: existing masks are rebuilt
 
 // ---------- depth effect: where the buildings are, so the clock can sit behind them ----------
 // Works on a downscaled frame: the sky is grown from the top edge through smooth, similar-coloured pixels;
@@ -198,7 +198,7 @@ static bool MakeDepthMask(const std::wstring& video, const std::wstring& out, co
         Gm[y * SW + x] = sqrtf(gx * gx + gy * gy) / 8;
     }
     std::vector<uint8_t> sky(SW * SH, 0); std::vector<int> q;
-    for (int x = 0; x < SW; x++) for (int y = 0; y < 2; y++) { int i = y * SW + x; if (Gm[i] < 6 && L[i] < 90) { sky[i] = 1; q.push_back(i); } }
+    for (int x = 0; x < SW; x++) for (int y = 0; y < 2; y++) { int i = y * SW + x; if (Gm[i] < 6 && L[i] < 250) { sky[i] = 1; q.push_back(i); } }   // smooth = sky, day or night
     for (size_t k = 0; k < q.size(); k++) {   // grow through smooth, similar neighbours
         int i = q[k], x = i % SW, y = i / SW;
         const int nb[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
@@ -206,8 +206,34 @@ static bool MakeDepthMask(const std::wstring& video, const std::wstring& out, co
             int nx = x + d[0], ny = y + d[1]; if (nx < 0 || ny < 0 || nx >= SW || ny >= SH) continue;
             int j = ny * SW + nx; if (sky[j]) continue;
             float dc = fabsf(R[i] - R[j]) + fabsf(G[i] - G[j]) + fabsf(B[i] - B[j]);
-            if (Gm[j] < 10 && dc < 14 && L[j] < 205) { sky[j] = 1; q.push_back(j); }   // fog/haze counts as sky
+            if (Gm[j] < 10 && dc < 14 && L[j] < 250) { sky[j] = 1; q.push_back(j); }   // fog/haze/bright sky count as sky
         }
+    }
+    {   // Drop SMALL foreground pieces (lights, haze patches, rain streaks inside the sky): they would punch random
+        // transparent spots into the clock. Buildings, hills or a subject are big connected shapes and stay.
+        std::vector<int> comp(SW * SH, -1), st, members; const int minArea = std::max(150, SW * SH / 400);
+        for (int s0 = 0; s0 < SW * SH; s0++) {
+            if (sky[s0] || comp[s0] >= 0) continue;
+            members.clear(); st.push_back(s0); comp[s0] = s0;
+            while (!st.empty()) {
+                int i = st.back(); st.pop_back(); members.push_back(i); int x = i % SW, y = i / SW;
+                const int nb[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                for (auto& d : nb) {
+                    int nx = x + d[0], ny = y + d[1]; if (nx < 0 || ny < 0 || nx >= SW || ny >= SH) continue;
+                    int j = ny * SW + nx; if (!sky[j] && comp[j] < 0) { comp[j] = s0; st.push_back(j); }
+                }
+            }
+            if (int(members.size()) < minArea) for (int i : members) sky[i] = 1;
+        }
+    }
+    // Safety: no clear sky along the top, or foreground covering most of where the clock goes -> no depth effect
+    // (better a normal clock than one that disappears behind a wrongly-masked wall).
+    int topSky = 0, band = 0, bandFg = 0;
+    for (int x = 0; x < SW; x++) topSky += sky[x];
+    for (int y = SH * 10 / 100; y < SH * 43 / 100; y++) for (int x = SW / 4; x < SW * 3 / 4; x++) { band++; bandFg += !sky[y * SW + x]; }
+    if (topSky < SW / 4 || bandFg > band * 6 / 10) {
+        Log(L"depth: skipped (sky along the top %d%%, clock area covered %d%%)", topSky * 100 / SW, bandFg * 100 / std::max(1, band));
+        DeleteFileW(out.c_str()); return false;
     }
     // Full size: the coarse answer is bilinear up-sampled, then a guided filter (He et al.) with the full-size frame
     // as the guide snaps its edge onto the real building outlines: crisp and in the right place, not a blurred staircase.
@@ -256,8 +282,9 @@ static bool MakeDepthMask(const std::wstring& video, const std::wstring& out, co
     boxMean(mII, mI, GR); boxMean(mIP, mP, GR);
     std::vector<uint8_t> fg(N);
     for (size_t i = 0; i < N; i++) {
-        float q = (mI[i] * I[i] + mP[i] - 0.5f) * 1.8f + 0.5f;   // a little extra contrast keeps the edge crisp
-        fg[i] = uint8_t(std::clamp(q, 0.f, 1.f) * 255 + 0.5f);
+        float q = std::clamp((mI[i] * I[i] + mP[i] - 0.35f) / 0.3f, 0.f, 1.f);   // solid or clear, only a thin
+        q = q * q * (3 - 2 * q);                                                // anti-aliased edge: no faint spots
+        fg[i] = uint8_t(q * 255 + 0.5f);
     }
     std::vector<uint32_t> o(size_t(w) * h);
     for (size_t i = 0; i < o.size(); i++) o[i] = 0xFF000000u | fg[i] * 0x010101u;
@@ -563,7 +590,7 @@ static NOTIFYICONDATAW gNid{};
 static UINT WM_TASKBARCREATED;
 static bool gManualPause, gLocked, gDisplayOff, gCovered;
 enum { WM_TRAY = WM_APP + 1, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4 };
-enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_KEEP, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
+enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_KEEP, C_WORK, C_DEPTH, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
 
 // The desktop counts as covered when none of a grid of points over the work area hits it.
 // Handles maximised, full-screen and snapped layouts alike; ~24 cheap hit-tests every 2 s.
@@ -581,7 +608,19 @@ static bool DesktopCovered() {
     return true;
 }
 static const wchar_t* gTrigger = L"start";   // what noticed the change (log only)
+// Work mode: no video at all, so the user can get the memory back without quitting. The player, its GPU pipeline
+// and the wallpaper window go; Windows shows its own wallpaper (already the video's first frame).
+static bool WorkMode() { return RegDw(HKEY_CURRENT_USER, APP_KEY, L"WorkMode", 0) != 0; }
+static void StopDesktop() {
+    gDesk.Close(); gDesk.SetPoster(L"");
+    if (gHost && IsWindow(gHost)) DestroyWindow(gHost);
+    gHost = nullptr;
+    CoFreeUnusedLibrariesEx(0, 0); HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
+    Log(L"work mode: desktop video unloaded");
+}
 static void Update() {
+    if (!gHost) return;   // work mode
     bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
     bool keep = RegDw(HKEY_CURRENT_USER, APP_KEY, L"KeepPlaying", 0);   // "Keep playing when covered" (costs a little battery)
     bool play = !gManualPause && !gLocked && !gDisplayOff && (!gCovered || keep) && !OnBatteryOrSaver(pob);
@@ -666,6 +705,7 @@ static std::wstring DesktopFrame(const std::wstring& v) {
 }
 
 static void StartDesktop() {
+    if (WorkMode()) { StopDesktop(); return; }
     if (gHost && IsWindow(gHost)) { gDesk.Close(); DestroyWindow(gHost); }
     gHost = CreateWindowExW(WS_EX_NOACTIVATE, L"LiveWallHost", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     std::wstring v = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video");
@@ -707,10 +747,14 @@ static void ShowMenu(HWND h) {
     AppendMenuW(m, MF_STRING | (pob ? MF_CHECKED : 0), C_BATTERY, L"Pause on battery");
     bool keep = RegDw(HKEY_CURRENT_USER, APP_KEY, L"KeepPlaying", 0);
     AppendMenuW(m, MF_STRING | (keep ? MF_CHECKED : 0), C_KEEP, L"Keep playing when covered");
+    bool work = WorkMode();
+    AppendMenuW(m, MF_STRING | (work ? MF_CHECKED : 0), C_WORK, L"Work mode (free memory)");
     AppendMenuW(m, MF_STRING | (autostart ? MF_CHECKED : 0), C_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, C_PREVIEW, L"Preview lock screen");
     AppendMenuW(m, MF_STRING | (lockOn ? MF_CHECKED : 0) | (svc ? 0 : MF_GRAYED), C_LOCKON, L"Live lock screen");
+    bool depth = RegDw(HKEY_CURRENT_USER, APP_KEY, L"DepthEffect", 1);
+    AppendMenuW(m, MF_STRING | (depth ? MF_CHECKED : 0) | (svc ? 0 : MF_GRAYED), C_DEPTH, L"Depth effect (clock behind scenery)");
     AppendMenuW(m, MF_STRING, C_SERVICE, svc ? L"Remove lock screen service (admin)" : L"Install lock screen service (admin)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, C_EXIT, L"Exit");
@@ -725,6 +769,7 @@ static void ShowMenu(HWND h) {
     case C_PAUSE: gManualPause = !gManualPause; Update(); break;
     case C_BATTERY: SetDw(L"PauseOnBattery", !pob); Update(); break;
     case C_KEEP: SetDw(L"KeepPlaying", !keep); Update(); break;
+    case C_WORK: SetDw(L"WorkMode", !work); if (work) StartDesktop(); else StopDesktop(); break;   // the lock screen follows by itself
     case C_AUTOSTART:
         if (autostart) RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall");
         else { std::wstring q = L"\"" + exe + L"\""; RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall", REG_SZ, q.c_str(), DWORD((q.size() + 1) * 2)); }
@@ -736,6 +781,7 @@ static void ShowMenu(HWND h) {
         ShellExecuteW(nullptr, nullptr, exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
         break; }
     case C_LOCKON: SetDw(L"LockEnabled", !lockOn); break;
+    case C_DEPTH: SetDw(L"DepthEffect", !depth); break;   // the lock screen reads it on its next redraw
     case C_SERVICE: ShellExecuteW(nullptr, L"runas", exe.c_str(), svc ? L"--uninstall" : L"--install", nullptr, SW_HIDE); break;
     case C_EXIT: DestroyWindow(h); break;
     }
@@ -758,6 +804,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == T_SOON || w == T_LATE) KillTimer(h, UINT_PTR(w));
+        if (!gHost) return 0;   // work mode: nothing to pause or play
         gTrigger = w == T_CHECK ? L"poll" : L"window event";
         bool c = DesktopCovered();
         if (c != gCovered) { gCovered = c; Update(); }
@@ -772,7 +819,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (IsEqualGUID(s->PowerSetting, GUID_CONSOLE_DISPLAY_STATE)) gDisplayOff = *(DWORD*)s->Data == 0;
         }
         Update(); return TRUE;
-    case WM_DISPLAYCHANGE: Attach(); gDesk.Fit(); return 0;
+    case WM_DISPLAYCHANGE: if (gHost) { Attach(); gDesk.Fit(); } return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &gNid);
         gDesk.Close();
@@ -791,6 +838,7 @@ static int RunDesktop(HINSTANCE hi) {
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences", exe.c_str(), REG_SZ, L"GpuPreference=1;", 34);
 
     WNDCLASSW wc{}; wc.hInstance = hi; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
     wc.lpfnWndProc = HostProc; wc.lpszClassName = L"LiveWallHost"; wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassW(&wc);
     wc.lpfnWndProc = MsgProc; wc.lpszClassName = L"LiveWallMsg"; wc.hbrBackground = nullptr;
@@ -800,7 +848,8 @@ static int RunDesktop(HINSTANCE hi) {
 
     gNid.cbSize = sizeof gNid; gNid.hWnd = gMsg; gNid.uID = 1;
     gNid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; gNid.uCallbackMessage = WM_TRAY;
-    gNid.hIcon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+    int ics = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());   // tray size, so the icon isn't scaled down blurry
+    gNid.hIcon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, ics, ics, 0);
     if (!gNid.hIcon) gNid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy(gNid.szTip, L"LiveWall");
     Shell_NotifyIconW(NIM_ADD, &gNid);
@@ -952,6 +1001,20 @@ static std::wstring PulseStr(const wchar_t* name) {
 static bool LockPob() {
     std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
     return sid.empty() ? gL.pob : RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"PauseOnBattery", 1) != 0;
+}
+
+// Work mode (tray): the lock screen keeps its clock and widgets on the still frame, with no video loaded.
+static bool OverlayWorkMode() {
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    return !sid.empty() && RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"WorkMode", 0) != 0;
+}
+
+// Tray switch "Depth effect": the automatic mask only really understands outdoor scenes with sky, so the user can
+// turn it off for a video where the cut looks wrong. HKU\<sid> from the SYSTEM overlay, HKCU for --render.
+static bool DepthEnabled() {
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    if (!sid.empty()) return RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"DepthEffect", 1) != 0;
+    return RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"DepthEffect", 1) != 0;
 }
 
 struct LockInfo {
@@ -1236,7 +1299,7 @@ static void DrawOverlay(Dib& out) {
             SolidBrush wb(Color(255, 255, 255, 255)); g.FillPath(&wb, &path);
         }
         AbortPath(m.dc); GdiFlush();
-        bool dep = gL.depth.size() == size_t(W) * H;
+        bool dep = gL.depth.size() == size_t(W) * H && DepthEnabled();
         for (int y = std::max(0, top - K(30)); y < std::min(H, top + capH + K(30)); y++) {
             double t = std::clamp((y - top) / double(capH), 0.0, 1.0);
             int ga = int(150 - 58 * t);   // frosted glass: see-through, brighter at the top
@@ -1475,7 +1538,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (w == T_MINUTE) {   // parked clock stays current too; weather is only fetched while locked
             if (gL.shown) WeatherRefresh();
-            if (IsWindowVisible(gL.over) && !gL.fading && !gL.signin) RenderOverlay();
+            if (IsWindowVisible(gL.over) && !gL.fading && !gL.signin && (gL.shown || !OverlayWorkMode())) RenderOverlay();
             ArmMinute(h);
         }
         if (w == T_INPUT && gL.shown && !gL.preview && !gL.signin && !gL.fading) {   // LogonUI creates its own topmost window after us: stay above it
@@ -1536,7 +1599,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             auto* s = (POWERBROADCAST_SETTING*)l;
             if (IsEqualGUID(s->PowerSetting, GUID_CONSOLE_DISPLAY_STATE)) gL.displayOff = *(DWORD*)s->Data == 0;
         }
-        if (gL.displayOff && gL.shown) gL.player.Unload(); else if (gL.shown) gL.player.Reload();   // standby keeps it loaded (already paused)
+        if (gL.displayOff && gL.shown) gL.player.Unload(); else if (gL.shown && !OverlayWorkMode()) gL.player.Reload();   // standby keeps it loaded (already paused)
         gL.player.Set(gL.shown && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
         return TRUE;
     case WM_LBUTTONDOWN: case WM_KEYDOWN: if (gL.preview) PostQuitMessage(0); return 0;
@@ -1567,8 +1630,8 @@ static std::wstring LockEventName(DWORD sess) { return L"Global\\LiveWallLock" +
 // ...and this one when it has new widget data (Claude limits) for the overlay to redraw.
 static std::wstring RedrawEventName(DWORD sess) { return L"Global\\LiveWallRedraw" + std::to_wstring(sess); }
 
-// The lock. A parked overlay is already on screen with the video loaded, so press play FIRST: Windows stalls
-// window calls on this desktop for ~1.6 s during the lock transition, so raising above the sign-in UI comes after.
+// The lock. The parked overlay already shows the still frame + clock; the video loads now (the user's choice: no
+// video in RAM while unlocked) and starts from that same frame. Raising above the sign-in UI comes first.
 static void Activate() {
     gL.startTick = GetTickCount();
     gL.shown = true;
@@ -1577,7 +1640,7 @@ static void Activate() {
     WeatherRefresh();
     LockShow(true);
     Log(L"lock: raised above sign-in");
-    gL.player.Reload();          // only if the video was never loaded
+    if (!OverlayWorkMode()) { gL.player.Reload(); Log(L"lock: video loaded"); }
     ArmMinute(gL.video);
     HINSTANCE hi = GetModuleHandleW(nullptr);
     SetWindowsHookExW(WH_KEYBOARD_LL, KbHook, hi, 0);
@@ -1591,7 +1654,7 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     gL.preview = preview; gL.pob = pob; gL.mon = PrimaryRect(); gL.startTick = GetTickCount();
     SetupFonts(profile);
     WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = LockProc; wc.lpszClassName = L"LiveWallLock";
-    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
     RECT m = gL.mon;   // video window: not layered (a D3D flip swap chain can't present into a layered window)
     gL.video = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"LiveWallLock", L"", WS_POPUP,
@@ -1605,32 +1668,48 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     if (!standby) ShowWindow(gL.video, SW_SHOWNOACTIVATE);   // standby stays hidden: UAC prompts use this desktop too
     if (preview) SetForegroundWindow(gL.video);
 
-    // Standby = Aura's approach: started while unlocked and parked VISIBLE at the bottom of the lock desktop, video
-    // loaded and paused on frame 0 (no decoding). At the lock Windows just shows this desktop: nothing to create or
-    // show in the transition. Whatever Windows opens here later (UAC, Ctrl+Alt+Del) is created above us.
+    // Standby: started while unlocked and parked VISIBLE at the bottom of the lock desktop with the still frame and
+    // clock, but WITHOUT the video (only seen on a lock, so not worth ~200 MB all day): it loads at the lock.
+    // Whatever Windows opens on this desktop later (UAC, Ctrl+Alt+Del) is created above us.
     DWORD sess = 0; ProcessIdToSessionId(GetCurrentProcessId(), &sess);
     HANDLE lockEvt = standby ? CreateEventW(nullptr, FALSE, FALSE, LockEventName(sess).c_str()) : nullptr;
     if (lockEvt) {
-        gL.shown = false;
-        if (!gL.player.Open(gL.video, videoPath)) Log(L"lock video failed: %ls", videoPath.c_str());
+        gL.shown = false; gL.player.hwnd = gL.video; gL.player.path = videoPath;   // Reload() opens it at the lock
         for (HWND w : {gL.video, gL.over}) SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         for (HWND w : {gL.over, gL.video}) SetWindowPos(w, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   // video lowest, clock just above
         RenderOverlay(); ArmMinute(gL.video);
-        Log(L"lock: parked until session %lu locks", sess);
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
+        Log(L"lock: parked until session %lu locks (no video loaded)", sess);
     } else {
-        if (!gL.player.Open(gL.video, videoPath)) Log(L"lock video failed: %ls", videoPath.c_str());
+        gL.player.hwnd = gL.video; gL.player.path = videoPath;
+        if (!OverlayWorkMode() && !gL.player.Open(gL.video, videoPath)) Log(L"lock video failed: %ls", videoPath.c_str());
         Activate();
     }
 
     HANDLE redraw = preview ? nullptr : CreateEventW(nullptr, FALSE, FALSE, RedrawEventName(sess).c_str());   // service: new widget data
+    // Watch the user's LiveWall settings so Work mode unloads / reloads the video the moment it is switched
+    HKEY uk = nullptr; HANDLE regEvt = nullptr;
+    std::wstring usid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    if (!preview && !usid.empty() && RegOpenKeyExW(HKEY_USERS, (usid + L"\\Software\\LiveWall").c_str(), 0, KEY_NOTIFY | KEY_READ, &uk) == ERROR_SUCCESS) {
+        regEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        RegNotifyChangeKeyValue(uk, FALSE, REG_NOTIFY_CHANGE_LAST_SET, regEvt, TRUE);
+    }
     MSG msg;
     for (;;) {
-        HANDLE hs[2]; DWORD nh = 0;
+        HANDLE hs[3]; DWORD nh = 0;
         if (lockEvt) hs[nh++] = lockEvt;
         if (redraw) hs[nh++] = redraw;
+        if (regEvt) hs[nh++] = regEvt;
         DWORD r = MsgWaitForMultipleObjects(nh, hs, FALSE, INFINITE, QS_ALLINPUT);
         if (r < WAIT_OBJECT_0 + nh) {
-            if (hs[r - WAIT_OBJECT_0] == lockEvt) { CloseHandle(lockEvt); lockEvt = nullptr; Activate(); }
+            HANDLE hit = hs[r - WAIT_OBJECT_0];
+            if (hit == lockEvt) { CloseHandle(lockEvt); lockEvt = nullptr; Activate(); }
+            else if (hit == regEvt) {
+                RegNotifyChangeKeyValue(uk, FALSE, REG_NOTIFY_CHANGE_LAST_SET, regEvt, TRUE);
+                bool wm = OverlayWorkMode();
+                if (wm && gL.player.dev) { gL.player.Unload(); Log(L"work mode: lock video unloaded"); }
+                else if (!wm && !gL.player.dev && gL.shown && !gL.displayOff) { gL.player.Reload(); Log(L"work mode off: lock video loaded"); }
+            }
             else PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
             continue;
         }
@@ -1793,6 +1872,7 @@ static void PrepareFromUser(HANDLE ut) {
     DWORD pob = RegDw(HKEY_USERS, key, L"PauseOnBattery", 1), defDesk = RegDw(HKEY_USERS, key, L"LockDesktopDefault", 0);
     wchar_t prof[MAX_PATH]; DWORD pl = MAX_PATH; if (!GetUserProfileDirectoryW(ut, prof, &pl)) prof[0] = 0;
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Video", REG_SZ, video.c_str(), DWORD((video.size() + 1) * 2));
+    RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Source", REG_SZ, src.c_str(), DWORD((src.size() + 1) * 2));   // for VideoWatch
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Profile", REG_SZ, prof, DWORD((wcslen(prof) + 1) * 2));
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"PauseOnBattery", REG_DWORD, &pob, 4);
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockDesktopDefault", REG_DWORD, &defDesk, 4);
@@ -1897,6 +1977,33 @@ static DWORD WINAPI SvcHandler(DWORD ctrl, DWORD type, LPVOID data, LPVOID) {
     return NO_ERROR;
 }
 
+// The user picked another lock video in the tray: copy it in, make its still + depth mask and park a fresh overlay
+// right away, so the very next lock already shows it (the parked overlay can't read the user's file itself).
+static DWORD WINAPI VideoWatch(LPVOID) {
+    for (;;) {
+        std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserSid"), uk = sid + L"\\Software\\LiveWall";
+        HKEY k = nullptr;
+        if (sid.empty() || RegOpenKeyExW(HKEY_USERS, uk.c_str(), 0, KEY_NOTIFY | KEY_READ, &k) != ERROR_SUCCESS) {
+            if (WaitForSingleObject(gStop, 30000) == WAIT_OBJECT_0) return 0;
+            continue;
+        }
+        HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        RegNotifyChangeKeyValue(k, FALSE, REG_NOTIFY_CHANGE_LAST_SET, e, TRUE);
+        HANDLE hs[2] = {gStop, e};
+        DWORD r = WaitForMultipleObjects(2, hs, FALSE, 600000);   // re-open now and then: another user may sign in
+        RegCloseKey(k); CloseHandle(e);
+        if (r == WAIT_OBJECT_0) return 0;
+        if (r != WAIT_OBJECT_0 + 1) continue;
+        std::wstring src = RegStr(HKEY_USERS, uk, L"LockVideo", RegStr(HKEY_USERS, uk, L"Video"));
+        if (src.empty() || src == RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Source")) continue;
+        DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
+        if (sess == 0xFFFFFFFF || !WTSQueryUserToken(sess, &ut)) continue;
+        CloseHandle(ut);
+        Log(L"svc: lock video changed to %ls", src.c_str());
+        Launch(sess, true);
+    }
+}
+
 // Boot: nobody is signed in and no lock event will come, so show the sign-in screen ourselves.
 static DWORD WINAPI BootWatch(LPVOID) {
     for (int i = 0; i < 150; i++) {   // the console session can take a moment to exist
@@ -1919,6 +2026,7 @@ static void WINAPI SvcMain(DWORD, LPWSTR*) {
     gSt.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
     gSt.dwCurrentState = SERVICE_RUNNING; SetServiceStatus(gSvc, &gSt);
     CloseHandle(CreateThread(nullptr, 0, BootWatch, nullptr, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, VideoWatch, nullptr, 0, nullptr));
     WaitForSingleObject(gStop, INFINITE);
     SeeThrough(false);   // stop or shutdown: Windows must show the still on its own again
     SkipLockApp(WTSGetActiveConsoleSessionId(), false);
