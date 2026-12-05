@@ -164,7 +164,7 @@ static bool SavePng(Gdiplus::Bitmap& b, const std::wstring& path) {
 }
 
 static void BoxBlur(std::vector<uint8_t>& a, int w, int h, int r);
-static const wchar_t* DEPTH_VER = L"|4";   // bump when the mask method changes: existing masks are rebuilt
+static const wchar_t* DEPTH_VER = L"|5";   // bump when the mask method changes: existing masks are rebuilt
 
 // ---------- depth effect: where the buildings are, so the clock can sit behind them ----------
 // Works on a downscaled frame: the sky is grown from the top edge through smooth, similar-coloured pixels;
@@ -226,6 +226,18 @@ static bool MakeDepthMask(const std::wstring& video, const std::wstring& out, co
             }
             if (int(members.size()) < minArea) for (int i : members) sky[i] = 1;
         }
+    }
+    {   // Skyline: a building fills everything below its top. Each column is sky down to its first foreground pixel and
+        // solid below it, so dark windows and unlit walls (dark and smooth, like a night sky) leave no holes in the
+        // clock. A median over 7 columns removes poles, antennas and notches that would slice through the digits.
+        const int MR = 3; std::vector<int> top(SW, SH), med(SW);
+        for (int x = 0; x < SW; x++) for (int y = 0; y < SH; y++) if (!sky[y * SW + x]) { top[x] = y; break; }
+        for (int x = 0; x < SW; x++) {
+            int v[2 * MR + 1], n = 0;
+            for (int d = -MR; d <= MR; d++) v[n++] = top[std::clamp(x + d, 0, SW - 1)];
+            std::nth_element(v, v + MR, v + n); med[x] = v[MR];
+        }
+        for (int x = 0; x < SW; x++) for (int y = 0; y < SH; y++) sky[y * SW + x] = y < med[x];
     }
     // Safety: no clear sky along the top, or foreground covering most of where the clock goes -> no depth effect
     // (better a normal clock than one that disappears behind a wrongly-masked wall).
@@ -1247,6 +1259,7 @@ static void DrawOverlay(Dib& out) {
     out.Clear();
     LockInfo in; GatherInfo(in);
     SYSTEMTIME st; GetLocalTime(&st);
+    if (const char* ft = getenv("LW_TIME")) { st.wHour = WORD(atoi(ft) / 100); st.wMinute = WORD(atoi(ft) % 100); }   // --render tests: HHMM
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
     {   // soft dark fade from the left edge so the widget column reads over bright neon (no card)
         const int sx = K(620);
@@ -1333,13 +1346,41 @@ static void DrawOverlay(Dib& out) {
         }
         AbortPath(m.dc); GdiFlush();
         bool dep = gL.depth.size() == size_t(W) * H && DepthEnabled();
-        for (int y = std::max(0, top - K(30)); y < std::min(H, top + capH + K(30)); y++) {
+        const int y0 = std::max(0, top - K(30)), y1 = std::min(H, top + capH + K(30)), BH = std::max(0, y1 - y0);
+        std::vector<uint8_t> cov(size_t(W) * BH);   // what shows of the digits once the scenery is in front
+        for (int y = y0; y < y1; y++) for (int x = 0; x < W; x++) {
+            size_t i = size_t(y) * W + x; int c = m.px[i] >> 8 & 255;
+            cov[size_t(y - y0) * W + x] = uint8_t(dep ? c * (255 - gL.depth[i]) / 255 : c);
+        }
+        if (dep) {   // a bit of a digit cut off by the scenery, much smaller than the digit, reads as a stray spot: drop it
+            auto label = [&](auto val, std::vector<int>& id, std::vector<double>& area) {   // 8-connected pieces
+                id.assign(cov.size(), -1); area.clear(); std::vector<int> st;
+                for (int s = 0; s < int(cov.size()); s++) {
+                    if (id[s] >= 0 || !val(s)) continue;
+                    int lb = int(area.size()); area.push_back(0); id[s] = lb; st.push_back(s);
+                    while (!st.empty()) {
+                        int i = st.back(); st.pop_back(); area[lb] += val(i); int x = i % W, y = i / W;
+                        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                            int nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= W || ny >= BH) continue;
+                            int j = ny * W + nx; if (id[j] < 0 && val(j)) { id[j] = lb; st.push_back(j); }
+                        }
+                    }
+                }
+            };
+            std::vector<int> gid, pid; std::vector<double> gArea, pArea;
+            label([&](int i) { return int(m.px[size_t(i / W + y0) * W + i % W] >> 8 & 255); }, gid, gArea);   // whole glyphs
+            label([&](int i) { return int(cov[i]); }, pid, pArea);                                         // visible pieces
+            std::vector<int> glyphOf(pArea.size(), -1);
+            for (size_t i = 0; i < cov.size(); i++) if (pid[i] >= 0 && glyphOf[pid[i]] < 0) glyphOf[pid[i]] = gid[i];
+            for (size_t i = 0; i < cov.size(); i++)
+                if (pid[i] >= 0 && pArea[pid[i]] < 0.15 * gArea[glyphOf[pid[i]]]) cov[i] = 0;
+        }
+        for (int y = y0; y < y1; y++) {
             double t = std::clamp((y - top) / double(capH), 0.0, 1.0);
             int ga = int(150 - 58 * t);   // frosted glass: see-through, brighter at the top
             for (int x = 0; x < W; x++) {
-                size_t i = size_t(y) * W + x; int c = m.px[i] >> 8 & 255; if (!c) continue;
-                int a = c * ga / 255; if (dep) a = a * (255 - gL.depth[i]) / 255;
-                Blend(out.px[i], 236, 238, 244, a);
+                int c = cov[size_t(y - y0) * W + x]; if (!c) continue;
+                Blend(out.px[size_t(y) * W + x], 236, 238, 244, c * ga / 255);
             }
         }
     }
