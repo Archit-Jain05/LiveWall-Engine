@@ -109,7 +109,26 @@ static bool SaveJpeg(Gdiplus::Bitmap& b, const std::wstring& path) {
     return false;
 }
 // One decoded frame (xRGB, top-down) at a fraction of the video's length.
+// Pictures work wherever a video does (desktop, lock screen): the formats Windows' GDI+ reads.
+static bool IsImageFile(const std::wstring& p) {
+    size_t dot = p.find_last_of(L'.'); if (dot == std::wstring::npos) return false;
+    std::wstring e = p.substr(dot); for (auto& c : e) c = towlower(c);
+    for (auto x : {L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".tif", L".tiff"}) if (e == x) return true;
+    return false;
+}
+// A picture as 32-bit pixels, scaled down to at most 3840 x 2160 (a huge photo would only cost memory).
+static bool ReadPicture(const std::wstring& file, std::vector<uint32_t>& px, UINT& w, UINT& h) {
+    Gdiplus::Bitmap src(file.c_str());
+    if (src.GetLastStatus() != Gdiplus::Ok || !src.GetWidth() || !src.GetHeight()) { Log(L"picture: cannot read %ls", file.c_str()); return false; }
+    double sc = std::min(1.0, std::min(3840.0 / src.GetWidth(), 2160.0 / src.GetHeight()));
+    w = std::max(1u, UINT(src.GetWidth() * sc + 0.5)); h = std::max(1u, UINT(src.GetHeight() * sc + 0.5));
+    px.assign(size_t(w) * h, 0);
+    Gdiplus::Bitmap dst(w, h, w * 4, PixelFormat32bppRGB, (BYTE*)px.data());
+    { Gdiplus::Graphics g(&dst); g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf); g.DrawImage(&src, 0, 0, w, h); }
+    return true;
+}
 static bool ReadFrame(const std::wstring& video, double frac, std::vector<uint32_t>& px, UINT& w, UINT& h) {
+    if (IsImageFile(video)) return ReadPicture(video, px, w, h);
     IMFAttributes* at = nullptr; MFCreateAttributes(&at, 1);
     at->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     IMFSourceReader* r = nullptr;
@@ -639,7 +658,7 @@ static NOTIFYICONDATAW gNid{};
 static UINT WM_TASKBARCREATED;
 static bool gManualPause, gLocked, gDisplayOff, gCovered;
 enum { WM_TRAY = WM_APP + 1, WM_APP_SETTINGS = WM_APP + 20, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4 };
-static std::wstring gLastVideo; static bool gLastWork;   // what the settings watch compares against
+static std::wstring gLastVideo; static bool gLastWork, gLastOn;   // what the settings watch compares against
 enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_KEEP, C_WORK, C_DEPTH, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
 
 // The desktop counts as covered when none of a grid of points over the work area hits it.
@@ -661,13 +680,46 @@ static const wchar_t* gTrigger = L"start";   // what noticed the change (log onl
 // Work mode: no video at all, so the user can get the memory back without quitting. The player, its GPU pipeline
 // and the wallpaper window go; Windows shows its own wallpaper (already the video's first frame).
 static bool WorkMode() { return RegDw(HKEY_CURRENT_USER, APP_KEY, L"WorkMode", 0) != 0; }
+static bool DesktopOn() { return RegDw(HKEY_CURRENT_USER, APP_KEY, L"DesktopEnabled", 1) != 0; }   // LiveWall Settings: "Live wallpaper"
+
+// The user's own Windows wallpaper (Settings > Personalization) is remembered before LiveWall sets one of its own
+// (a video's still, or a picture), and put back when the live desktop is switched off.
+static const wchar_t* DESK_KEY = L"Control Panel\\Desktop";
+static void RememberWindowsWallpaper() {
+    std::wstring cur = RegStr(HKEY_CURRENT_USER, DESK_KEY, L"WallPaper");
+    if (cur.empty() || !_wcsicmp(cur.c_str(), RegStr(HKEY_CURRENT_USER, APP_KEY, L"SetWallpaper").c_str())) return;   // ours
+    SetStr(L"WinWallpaper", cur);
+    SetStr(L"WinWallpaperStyle", RegStr(HKEY_CURRENT_USER, DESK_KEY, L"WallpaperStyle", L"10"));
+    SetStr(L"WinWallpaperTile", RegStr(HKEY_CURRENT_USER, DESK_KEY, L"TileWallpaper", L"0"));
+}
+static void SetWindowsWallpaper(const std::wstring& path, const std::wstring& style, const std::wstring& tile, bool ours) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, DESK_KEY, L"WallpaperStyle", REG_SZ, style.c_str(), DWORD((style.size() + 1) * 2));
+    RegSetKeyValueW(HKEY_CURRENT_USER, DESK_KEY, L"TileWallpaper", REG_SZ, tile.c_str(), DWORD((tile.size() + 1) * 2));
+    SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (PVOID)path.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    SetStr(L"SetWallpaper", ours ? path : L"");
+}
+static void RestoreWindowsWallpaper() {
+    std::wstring p = RegStr(HKEY_CURRENT_USER, APP_KEY, L"WinWallpaper"), ours = RegStr(HKEY_CURRENT_USER, APP_KEY, L"SetWallpaper");
+    if (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES)   // never remembered: Windows' own history, newest first
+        for (int i = 0; i < 5 && (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES); i++) {
+            std::wstring h = RegStr(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers", (L"BackgroundHistoryPath" + std::to_wstring(i)).c_str());
+            std::wstring lo = h; for (auto& c : lo) c = towlower(c);
+            p = h.empty() || lo.find(L"\\livewall\\") != std::wstring::npos || !_wcsicmp(h.c_str(), ours.c_str()) ? L"" : h;
+        }
+    if (p.empty()) return;
+    if (_wcsicmp(RegStr(HKEY_CURRENT_USER, DESK_KEY, L"WallPaper").c_str(), p.c_str()))
+        SetWindowsWallpaper(p, RegStr(HKEY_CURRENT_USER, APP_KEY, L"WinWallpaperStyle", L"10"), RegStr(HKEY_CURRENT_USER, APP_KEY, L"WinWallpaperTile", L"0"), false);
+    else SetStr(L"SetWallpaper", L"");
+    SetStr(L"FrameFor", L"");   // switched on again later: the video's still goes back in
+    Log(L"desktop: off, Windows wallpaper restored (%ls)", p.c_str());
+}
 static void StopDesktop() {
     gDesk.Close(); gDesk.SetPoster(L"");
     if (gHost && IsWindow(gHost)) DestroyWindow(gHost);
     gHost = nullptr;
     CoFreeUnusedLibrariesEx(0, 0); HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
-    Log(L"work mode: desktop video unloaded");
+    Log(L"desktop video unloaded");
 }
 static void Update() {
     if (!gHost) return;   // work mode
@@ -746,16 +798,24 @@ static std::wstring DesktopFrame(const std::wstring& v) {
     wchar_t stamp[600]; swprintf(stamp, 600, L"%lu-%lu-%ls", fa.nFileSizeLow, fa.ftLastWriteTime.dwLowDateTime, v.c_str());
     if (RegStr(HKEY_CURRENT_USER, APP_KEY, L"FrameFor") == stamp && GetFileAttributesW(jpg.c_str()) != INVALID_FILE_ATTRIBUTES) return jpg;
     if (!SaveFirstFrame(v, jpg)) return L"";
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"WallpaperStyle", REG_SZ, L"10", 6);   // Fill
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"TileWallpaper", REG_SZ, L"0", 4);
-    SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (PVOID)jpg.c_str(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    RememberWindowsWallpaper();
+    SetWindowsWallpaper(jpg, L"10", L"0", true);   // Fill
     SetStr(L"FrameFor", stamp);
     Log(L"desktop still frame set from %ls", v.c_str());
     return jpg;
 }
 
 static void StartDesktop() {
+    if (!DesktopOn()) { StopDesktop(); RestoreWindowsWallpaper(); return; }   // Windows' own wallpaper, at once
     if (WorkMode()) { StopDesktop(); return; }
+    std::wstring pic = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video");
+    if (IsImageFile(pic)) {   // a picture: Windows shows it itself, nothing plays
+        StopDesktop();
+        if (_wcsicmp(RegStr(HKEY_CURRENT_USER, DESK_KEY, L"WallPaper").c_str(), pic.c_str())) { RememberWindowsWallpaper(); SetWindowsWallpaper(pic, L"10", L"0", true); }
+        SetStr(L"FrameFor", L"");
+        Log(L"desktop: picture %ls", pic.c_str());
+        return;
+    }
     if (gHost && IsWindow(gHost)) { gDesk.Close(); DestroyWindow(gHost); }
     gHost = CreateWindowExW(WS_EX_NOACTIVATE, L"LiveWallHost", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     std::wstring v = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video");
@@ -854,10 +914,9 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (c != gCovered) { gCovered = c; Update(); }
         return 0; }
     case WM_APP_SETTINGS: {   // LiveWall Settings (or the tray) changed HKCU\Software\LiveWall: apply it now
-        std::wstring v = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video"); bool wk = WorkMode();
-        if (wk != gLastWork) { if (wk) StopDesktop(); else StartDesktop(); }
-        else if (v != gLastVideo && !wk) StartDesktop();
-        gLastVideo = v; gLastWork = wk;
+        std::wstring v = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video"); bool wk = WorkMode(), on = DesktopOn();
+        if (wk != gLastWork || on != gLastOn || v != gLastVideo) StartDesktop();   // it sorts out off, work mode, picture or video
+        gLastVideo = v; gLastWork = wk; gLastOn = on;
         Update(); return 0; }
     case WM_WTSSESSION_CHANGE:
         if (w == WTS_SESSION_LOCK) gLocked = true;
@@ -921,7 +980,7 @@ static int RunDesktop(HINSTANCE hi) {
         if (!v.empty()) SetStr(L"Video", v);
     }
     StartDesktop();
-    gLastVideo = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video"); gLastWork = WorkMode();
+    gLastVideo = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video"); gLastWork = WorkMode(); gLastOn = DesktopOn();
     // LiveWall Settings finds this exe here (lock screen preview, service install), and its changes reach us at once
     RegSetKeyValueW(HKEY_CURRENT_USER, APP_KEY, L"ExePath", REG_SZ, exe.c_str(), DWORD((exe.size() + 1) * 2));
     CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
@@ -2166,6 +2225,7 @@ static void Activate() {
 static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const std::wstring& profile, const std::wstring& frame, bool preview, bool standby) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     gL.preview = preview; gL.pob = pob; gL.mon = PrimaryRect(); gL.startTick = GetTickCount(); gL.profile = profile;
+    const bool picture = IsImageFile(videoPath);   // a picture: its still is the lock screen, no video to load
     SetupFonts(profile);
     WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = LockProc; wc.lpszClassName = L"LiveWallLock";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
@@ -2193,15 +2253,15 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     DWORD sess = 0; ProcessIdToSessionId(GetCurrentProcessId(), &sess);
     HANDLE lockEvt = standby ? CreateEventW(nullptr, FALSE, FALSE, LockEventName(sess).c_str()) : nullptr;
     if (lockEvt) {
-        gL.shown = false; gL.player.hwnd = gL.video; gL.player.path = videoPath;   // Reload() opens it at the lock
+        gL.shown = false; gL.player.hwnd = gL.video; gL.player.path = picture ? L"" : videoPath;   // Reload() opens it at the lock
         for (HWND w : {gL.video, gL.over}) SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         for (HWND w : {gL.over, gL.video}) SetWindowPos(w, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   // video lowest, clock just above
         RenderOverlay(); ArmMinute(gL.video);
         SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
         Log(L"lock: parked until session %lu locks (no video loaded)", sess);
     } else {
-        gL.player.hwnd = gL.video; gL.player.path = videoPath;
-        if (!OverlayWorkMode() && !gL.player.Open(gL.video, videoPath)) Log(L"lock video failed: %ls", videoPath.c_str());
+        gL.player.hwnd = gL.video; gL.player.path = picture ? L"" : videoPath;
+        if (!picture && !OverlayWorkMode() && !gL.player.Open(gL.video, videoPath)) Log(L"lock video failed: %ls", videoPath.c_str());
         Activate();
     }
 
@@ -2286,7 +2346,7 @@ static std::wstring PublicDir() {
 // SYSTEM overlay never opens a user-controlled path (no network/UNC tricks with machine creds).
 static std::wstring CacheVideo(HANDLE userTok, const std::wstring& src, bool& changed) {
     changed = false;
-    const wchar_t* exts[] = {L".mp4", L".mkv", L".mov", L".wmv", L".avi", L".webm", L".m4v"};
+    const wchar_t* exts[] = {L".mp4", L".mkv", L".mov", L".wmv", L".avi", L".webm", L".m4v", L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".tif", L".tiff"};
     size_t dot = src.find_last_of(L'.');
     std::wstring ext = dot == std::wstring::npos ? L"" : src.substr(dot);
     for (auto& ch : ext) ch = towlower(ch);
@@ -2339,7 +2399,24 @@ static void SetLockImage(const std::wstring& video) {
 // no backdrop, so our video under its sign-in window stays visible behind the password box. LogonUI reads
 // this when it starts (each lock), so it is switched on while a user is signed in. At boot nothing of ours
 // runs yet, so sign-out/shutdown/stop put the real still back for an instant boot screen.
+// Windows' own lock screen app: renamed away while LiveWall shows the lock screen (it would flash and respawn),
+// back when the live lock screen is off or LiveWall is removed.
+static void LockAppFolder(bool on) {
+    wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
+    std::wstring dir = std::wstring(win) + L"\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy", off = dir + L".disabled-by-LiveWall";
+    const std::wstring& from = on ? off : dir; const std::wstring& to = on ? dir : off;
+    if (GetFileAttributesW(from.c_str()) == INVALID_FILE_ATTRIBUTES || GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    if (MoveFileExW(from.c_str(), to.c_str(), 0)) Log(L"svc: Windows lock screen app %ls", on ? L"restored" : L"set aside");
+    else Log(L"svc: Windows lock screen app %ls failed (%lu)", on ? L"restore" : L"set-aside", GetLastError());
+}
 static void SeeThrough(bool on) {
+    if (!RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1)) {   // live lock screen off: Settings' own picture and lock screen
+        for (auto v : {L"LockScreenImagePath", L"LockScreenImageUrl", L"LockScreenImageStatus"}) RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, CSP_KEY, v);
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, POL_KEY, L"DisableLogonBackgroundImage");
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, PERS_POL, L"NoLockScreen");
+        Log(L"svc: lock screen is Windows' own");
+        return;
+    }
     std::wstring video = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Video");
     on = on && RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1) && !video.empty() && GetFileAttributesW(video.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::wstring img = on ? NO_PICTURE : RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockImage");
@@ -2459,9 +2536,13 @@ static DWORD WINAPI LaunchOverlay(LPVOID p) {
     if (user) { PrepareFromUser(ut); if (standby) UpdateAiRows(ut, sess); CloseHandle(ut); }
     std::wstring video = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Video");
     if (!RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1) || video.empty() || GetFileAttributesW(video.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        Log(L"svc: live lock screen off or no video cached: leaving Windows' own"); if (gen == gGen) KillOverlay(sess); SeeThrough(false); SkipLockApp(sess, false); return 0;
+        Log(L"svc: live lock screen off or no video cached: leaving Windows' own");
+        if (gen == gGen) KillOverlay(sess);
+        SeeThrough(false); SkipLockApp(sess, false);
+        if (!RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1)) LockAppFolder(true);
+        return 0;
     }
-    if (standby) { SeeThrough(true); SkipLockApp(sess, true); }   // ready for the next lock
+    if (standby) { SeeThrough(true); SkipLockApp(sess, true); LockAppFolder(false); }   // ready for the next lock
     else if (user) StartKillLockApp(sess);      // locked with no standby overlay: cold start
     std::wstring frame = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockImage", L"-");
     std::wstring prof = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Profile");
@@ -2543,6 +2624,11 @@ static DWORD WINAPI VideoWatch(LPVOID) {
         if (r == WAIT_OBJECT_0) return 0;
         if (r != WAIT_OBJECT_0 + 1) continue;
         MirrorUserSettings(sid);   // a tray setting changed: keep the boot copy current
+        if (RegDw(HKEY_USERS, uk, L"LockEnabled", 1) != RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1)) {   // live lock screen on/off
+            DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
+            if (sess != 0xFFFFFFFF && WTSQueryUserToken(sess, &ut)) { CloseHandle(ut); Log(L"svc: live lock screen switched %ls", RegDw(HKEY_USERS, uk, L"LockEnabled", 1) ? L"on" : L"off"); Launch(sess, true); }
+            continue;
+        }
         std::wstring src = RegStr(HKEY_USERS, uk, L"LockVideo", RegStr(HKEY_USERS, uk, L"Video"));
         if (src.empty() || src == RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Source")) continue;
         DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
@@ -2600,6 +2686,8 @@ static int Install(bool remove) {
         // hand the lock screen picture back to Settings
         for (auto v : {L"LockScreenImagePath", L"LockScreenImageUrl", L"LockScreenImageStatus"}) RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, CSP_KEY, v);
         RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, POL_KEY, L"DisableLogonBackgroundImage");
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, PERS_POL, L"NoLockScreen");
+        LockAppFolder(true);
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, HKLM_KEY);
         MoveFileExW(dst.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         return 0;
