@@ -26,6 +26,7 @@
 #include <gdiplus.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
+#include <dcomp.h>
 #include <d3d10.h>
 #include <winhttp.h>
 #include <string>
@@ -443,6 +444,10 @@ struct D3DPlayer {
     HANDLE thread = nullptr, wake = nullptr; volatile bool quit = false;
     D3D11_BOX crop{};
     LONG winW = 0, winH = 0;   // window size the crop was made for
+    // Lock screen: present through DirectComposition into a layered, click-through window. Windows pushes ordinary
+    // opaque windows below its active sign-in UI (Windows Hello) but lets click-through ones stay on top.
+    bool comp = false;
+    IDCompositionDevice* dcd = nullptr; IDCompositionTarget* dct = nullptr; IDCompositionVisual* dcv = nullptr;
     LONGLONG pos = 0;   // last shown frame (100 ns): continue from here after an Unload
     ULONG frames = 0;
 
@@ -482,24 +487,39 @@ struct D3DPlayer {
         MFVideoArea area; UINT32 asz;   // decoders pad 1080 to 1088: use only the real picture
         if (SUCCEEDED(cur->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&area, sizeof area, &asz)) && area.Area.cy > 0) { vw = area.Area.cx; vh = area.Area.cy; }
         cur->Release();
-        RECT rc; GetClientRect(hwnd, &rc); winW = rc.right; winH = rc.bottom;   // crop to fill ("Fill" wallpaper mode); DXGI stretches the rest
-        double va = double(vw) / vh, wa = double(rc.right) / std::max(1L, rc.bottom);
-        UINT cw = vw, ch = vh;
-        if (va > wa) cw = UINT(vh * wa + 0.5); else ch = UINT(vw / wa + 0.5);
-        crop = {(vw - cw) / 2, (vh - ch) / 2, 0, (vw - cw) / 2 + cw, (vh - ch) / 2 + ch, 1};
+        // The decoder's video processor also RESIZES on the GPU: ask for frames that just cover the window (fill),
+        // so we copy a window-sized centre crop 1:1. Cheaper for 4K sources, and no scaling step afterwards.
+        RECT rc; GetClientRect(hwnd, &rc); winW = std::max(1L, rc.right); winH = std::max(1L, rc.bottom);
+        double sc0 = std::max(double(winW) / vw, double(winH) / vh);
+        UINT ow = (UINT(vw * sc0 + 0.5) + 1) & ~1u, oh = (UINT(vh * sc0 + 0.5) + 1) & ~1u;
+        ow = std::max<UINT>(ow, UINT(winW)); oh = std::max<UINT>(oh, UINT(winH));
+        IMFMediaType* t2 = nullptr; MFCreateMediaType(&t2);
+        t2->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); t2->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_ARGB32);
+        MFSetAttributeSize(t2, MF_MT_FRAME_SIZE, ow, oh);
+        MFSetAttributeRatio(t2, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        bool scaled = SUCCEEDED(rd->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, t2)); t2->Release();
+        if (!scaled) { ow = vw; oh = vh; }   // decoder can't resize: native size, centre crop (the HWND path still stretches)
+        UINT cw = std::min<UINT>(ow, scaled ? UINT(winW) : ow), ch = std::min<UINT>(oh, scaled ? UINT(winH) : oh);
+        if (!scaled) { double va = double(vw) / vh, wa = double(winW) / winH; if (va > wa) cw = UINT(vh * wa + 0.5); else ch = UINT(vw / wa + 0.5); }
+        crop = {(ow - cw) / 2, (oh - ch) / 2, 0, (ow - cw) / 2 + cw, (oh - ch) / 2 + ch, 1};
         IDXGIDevice* dd = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
         dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dd); dd->GetAdapter(&ad); ad->GetParent(__uuidof(IDXGIFactory2), (void**)&fac);
         DXGI_SWAP_CHAIN_DESC1 d{}; d.Width = cw; d.Height = ch; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
         // Flip model. (Blt model was tried to rule out independent flip: 11-12% CPU vs 2.9%, so not an option.)
         d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2; d.Scaling = DXGI_SCALING_STRETCH;
         d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        hr = fac ? fac->CreateSwapChainForHwnd(dev, hwnd, &d, nullptr, nullptr, &sc) : E_FAIL;
+        if (comp) {   // 1:1, no DComp transforms (GCC and MSVC disagree on the vtable order of their overloads: crash)
+            hr = fac ? fac->CreateSwapChainForComposition(dev, &d, nullptr, &sc) : E_FAIL;
+            if (SUCCEEDED(hr) && !dcd) hr = Attach(hwnd);
+            if (SUCCEEDED(hr)) hr = dcv->SetContent(sc);
+            if (SUCCEEDED(hr)) hr = dcd->Commit();
+        } else hr = fac ? fac->CreateSwapChainForHwnd(dev, hwnd, &d, nullptr, nullptr, &sc) : E_FAIL;
         if (fac) fac->Release(); if (ad) ad->Release(); if (dd) dd->Release();
         if (FAILED(hr)) return Fail(L"swap chain", hr);
         if (pos) { PROPVARIANT v; PropVariantInit(&v); v.vt = VT_I8; v.hVal.QuadPart = pos; rd->SetCurrentPosition(GUID_NULL, v); }
         quit = false; wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         thread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD { ((D3DPlayer*)p)->Run(); return 0; }, this, 0, nullptr);
-        Log(L"video: %ux%u, crop %ux%u, D3D11 on %ls", vw, vh, cw, ch, gpu);
+        Log(L"video: %ux%u decoded at %ux%u, shown %ux%u, D3D11 on %ls%ls", vw, vh, ow, oh, cw, ch, gpu, comp ? L" (composition)" : L"");
         return true;
     }
     // Decode thread: shows the first frame, then sleeps on 'wake' while paused (no CPU, no decoding).
@@ -533,7 +553,7 @@ struct D3DPlayer {
             ctx->CopySubresourceRegion(bb, 0, 0, 0, 0, tex, sub, &crop);
             HRESULT hr = sc->Present(1, 0);
             ready = true;
-            if (!frames++) Log(L"video: first frame presented (0x%08lx)", hr);
+            if (!frames++) Log(L"video: first frame presented (0x%08lx)", hr);   // owner may drop its still
         }
         if (bb) bb->Release(); if (tex) tex->Release(); if (db) db->Release(); if (b) b->Release();
     }
@@ -551,6 +571,7 @@ struct D3DPlayer {
         }
         if (wake) { CloseHandle(wake); wake = nullptr; }
         if (rd) { rd->Release(); rd = nullptr; }
+        if (dcv) { dcv->SetContent(nullptr); dcd->Commit(); }   // the composition target itself stays: see Attach
         if (sc) { sc->Release(); sc = nullptr; }
         if (mgr) { mgr->Release(); mgr = nullptr; }
         if (ctx) { ctx->Release(); ctx = nullptr; }
@@ -564,6 +585,18 @@ struct D3DPlayer {
         Log(L"video: unloaded (resume at %lld ms)", pos / 10000);
     }
     void Reload() { if (!dev && !path.empty()) Open(hwnd, path); }
+    // Lock: the composition target goes on the window while it is parked, so the lock only sets the video's swap chain
+    // as its content. No rendering device needed for the target itself: a few hundred KB.
+    HRESULT Attach(HWND h) {
+        comp = true; hwnd = h;
+        HRESULT hr = DCompositionCreateDevice(nullptr, __uuidof(IDCompositionDevice), (void**)&dcd);
+        if (SUCCEEDED(hr)) hr = dcd->CreateTargetForHwnd(h, TRUE, &dct);
+        if (SUCCEEDED(hr)) hr = dcd->CreateVisual(&dcv);
+        if (SUCCEEDED(hr)) hr = dct->SetRoot(dcv);
+        if (SUCCEEDED(hr)) hr = dcd->Commit();
+        Log(L"video: composition target on the window (0x%08lx)", hr);
+        return hr;
+    }
     void Fit() {   // window resized (display change): new crop + swap chain, same position
         RECT rc; if (!dev || !GetClientRect(hwnd, &rc) || (rc.right == winW && rc.bottom == winH)) return;
         Open(hwnd, path);
@@ -1445,25 +1478,45 @@ static void ShowLayer(Dib& d, BYTE alpha) {   // a premultiplied picture into th
     UpdateLayeredWindow(gL.over, scr, &pt, &sz, d.dc, &zero, 0, &bf, ULW_ALPHA);
     ReleaseDC(nullptr, scr);
 }
+// The lock video window's own picture: the still, shown the moment the lock comes up. The video, drawn over it by
+// DirectComposition, covers it from its first frame, and the still shows again whenever the video is unloaded.
+static void StillLayer(HWND h, RECT m, Gdiplus::Bitmap* still) {
+    Dib d(m.right - m.left, m.bottom - m.top); d.Clear();
+    if (still) {
+        RECT rc{0, 0, d.w, d.h}; DrawFill(d.dc, still, rc); GdiFlush();
+        for (size_t i = 0, n = size_t(d.w) * d.h; i < n; i++) d.px[i] |= 0xFF000000u;
+    }
+    POINT pt{m.left, m.top}, zero{0, 0}; SIZE sz{d.w, d.h}; BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(h, nullptr, &pt, &sz, d.dc, &zero, 0, &bf, ULW_ALPHA);
+}
 static void RenderOverlay() {
     Dib out(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
     DrawOverlay(out);
     ShowLayer(out, 255);
+}
+// The lock curtain: our video and clock above LogonUI. Windows won't raise our video window above LogonUI's window
+// (it rewrites the request to "below it"), and that window draws Windows' own lock picture and clock. So LogonUI's
+// window goes below ours instead. Keyboard focus stays with LogonUI; the sign-in layout puts it back on top.
+static void CurtainOrder() {
+    SetWindowPos(gL.video, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (gL.preview) return;
+    HWND logon = FindWindowW(L"LogonUI Logon Window", nullptr);
+    BOOL ok = logon && SetWindowPos(logon, gL.video, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    static bool said; if (!said) { said = true; Log(L"lock: LogonUI window %p below the video -> %d (error %lu)", logon, ok, GetLastError()); }
 }
 static void LockShow(bool show) {
     gL.shown = show;
     ShowWindow(gL.video, show ? SW_SHOWNOACTIVATE : SW_HIDE);
     ShowWindow(gL.over, show ? SW_SHOWNOACTIVATE : SW_HIDE);
     if (show) {
-        SetWindowPos(gL.video, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        CurtainOrder();
         RenderOverlay();
     }
     gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
 }
 
 enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, WM_APP_INPUT = WM_APP + 7, WM_APP_REDRAW = WM_APP + 9 };
-
 // Weather refresh in the background while the lock screen is up (cache older than 30 min), then redraw.
 static volatile LONG gWxBusy;
 static void WeatherRefresh() {
@@ -1529,8 +1582,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 KillTimer(h, T_FADE); gL.fading = false;
                 if (!gL.fadeIn) ShowWindow(gL.over, SW_HIDE);
                 else {   // the frozen curtain is opaque now: live video back on top, clock-only layer over it
-                    SetWindowPos(gL.video, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    CurtainOrder();
                     RenderOverlay();
                 }
             }
@@ -1541,10 +1593,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (IsWindowVisible(gL.over) && !gL.fading && !gL.signin && (gL.shown || !OverlayWorkMode())) RenderOverlay();
             ArmMinute(h);
         }
-        if (w == T_INPUT && gL.shown && !gL.preview && !gL.signin && !gL.fading) {   // LogonUI creates its own topmost window after us: stay above it
-            SetWindowPos(gL.video, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        if (w == T_INPUT && gL.shown && !gL.preview && !gL.signin && !gL.fading) CurtainOrder();   // LogonUI reorders itself: stay above it
         if (w == T_INPUT && gL.signin && !gL.fading && GetTickCount() - gL.inputAt > 60000) {   // idle: the curtain fades back in
             gL.signin = false;
             gL.player.Set(!gL.displayOff && !OnBatteryOrSaver(LockPob()));
@@ -1553,10 +1602,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (fade) ShowLayer(snap, 0); else RenderOverlay();
             ShowWindow(gL.over, SW_SHOWNOACTIVATE);
             if (fade) { SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); StartFade(true); }
-            else {
-                SetWindowPos(gL.video, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+            else CurtainOrder();
             Log(L"back to lock layout after idle (%ls)", fade ? L"fade" : L"instant: no snapshot");
         }
         if (w == T_INPUT && !gL.shown && GetTickCount() - gL.inputAt > 60000) {
@@ -1581,6 +1627,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             // playing behind the password box. Otherwise (boot) its backdrop is opaque: don't decode what nobody sees.
             bool see = RegStr(HKEY_LOCAL_MACHINE, CSP_KEY, L"LockScreenImagePath") == NO_PICTURE;
             HWND logon = FindWindowW(L"LogonUI Logon Window", nullptr);
+            if (logon) SetWindowPos(logon, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   // its password box back on top
             SetWindowPos(gL.video, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             if (logon) SetWindowPos(gL.video, logon, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             gL.player.Set(see && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
@@ -1656,15 +1703,20 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = LockProc; wc.lpszClassName = L"LiveWallLock";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
-    RECT m = gL.mon;   // video window: not layered (a D3D flip swap chain can't present into a layered window)
-    gL.video = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"LiveWallLock", L"", WS_POPUP,
+    RECT m = gL.mon;
+    // Lock: click-through layered window holding the still (StillLayer), the video over it via DirectComposition
+    gL.player.comp = !preview;
+    gL.video = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (preview ? 0 : WS_EX_LAYERED | WS_EX_TRANSPARENT),
+                               L"LiveWallLock", L"", WS_POPUP,
                                m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hi, nullptr);
+    if (!preview) gL.player.Attach(gL.video);
     gL.over = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"LiveWallLock", L"",
                               WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, hi, nullptr);   // not owned by the
     // video: dropping an owner to non-topmost drags its owned windows down too, and the fade layer must stay above LogonUI
     RegisterPowerSettingNotification(gL.video, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     RegisterPowerSettingNotification(gL.video, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
     if (frame != L"-") { gL.player.SetPoster(frame); LoadDepth(MaskFor(frame), m.right - m.left, m.bottom - m.top); }   // still + building mask
+    if (!preview) StillLayer(gL.video, m, gL.player.poster);
     if (!standby) ShowWindow(gL.video, SW_SHOWNOACTIVATE);   // standby stays hidden: UAC prompts use this desktop too
     if (preview) SetForegroundWindow(gL.video);
 
@@ -2084,6 +2136,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         StartServiceCtrlDispatcherW(t);
     } else if (a1 == L"--lockscreen" && argc >= 6) {
         rc = RunLock(hi, argv[2], argv[3][0] == L'1', argv[4], argv[5], argc > 6 && !wcscmp(argv[6], L"--preview"), argc > 6 && !wcscmp(argv[6], L"--standby"));
+    } else if (a1 == L"--bench3dc" && argc >= 3) {   // diagnostics: the lock's video window type, 640x360 top-left, 6 s
+        WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"LWBenchC"; RegisterClassW(&wc);
+        HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                                 L"LWBenchC", L"", WS_POPUP, 0, 0, 640, 360, nullptr, nullptr, hi, nullptr);
+        StillLayer(h, {0, 0, 640, 360}, nullptr);
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        static D3DPlayer bc; bc.Attach(h); bc.Open(h, argv[2]); bc.Set(true);
+        SetTimer(nullptr, 0, 6000, [](HWND, UINT, UINT_PTR, DWORD) { PostQuitMessage(0); });
+        MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+        bc.Close();
     } else if ((a1 == L"--bench" || a1 == L"--bench3d") && argc >= 3) {   // diagnostics: play 20 s full-screen at the bottom (MFPlay / D3D11 player)
         WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"LWBench"; RegisterClassW(&wc);
         RECT m = PrimaryRect();

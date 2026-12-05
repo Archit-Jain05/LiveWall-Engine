@@ -6,6 +6,6 @@ windres --preprocessor=gcc --preprocessor-arg=-E --preprocessor-arg=-xc --prepro
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 g++ -O2 -std=c++17 -municode -mwindows -static -s livewall.cpp livewall_res.o -o livewall.exe `
     -lmfplat -lmfreadwrite -lmfuuid -lole32 -loleaut32 -luuid -ldwmapi -lwtsapi32 -luserenv -lcomdlg32 `
-    -lgdiplus -lgdi32 -lshell32 -ladvapi32 -luser32 -ld3d11 -ldxgi -lwinhttp
+    -lgdiplus -lgdi32 -lshell32 -ladvapi32 -luser32 -ld3d11 -ldxgi -lwinhttp -ldcomp
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Get-Item livewall.exe | Select-Object Name, Length
