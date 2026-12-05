@@ -909,6 +909,12 @@ static std::wstring PulseStr(const wchar_t* name) {
     return v;
 }
 
+// The user's "Pause on battery" choice, read live (a parked overlay can run for hours after it was started).
+static bool LockPob() {
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    return sid.empty() ? gL.pob : RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"PauseOnBattery", 1) != 0;
+}
+
 struct LockInfo {
     bool wx = false; int temp = 0, code = 0, hi = 0, lo = 0, dCode[4]{}, dHi[4]{}, dLo[4]{};
     struct Row { std::wstring name; int pct, trend; };   // trend: 1 ahead of pace, -1 behind, 0 unknown
@@ -1351,7 +1357,7 @@ static void LockShow(bool show) {
         SetWindowPos(gL.over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         RenderOverlay();
     }
-    gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(gL.pob));
+    gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
 }
 
 enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, WM_APP_INPUT = WM_APP + 7, WM_APP_REDRAW = WM_APP + 9 };
@@ -1439,7 +1445,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (w == T_INPUT && gL.signin && !gL.fading && GetTickCount() - gL.inputAt > 60000) {   // idle: the curtain fades back in
             gL.signin = false;
-            gL.player.Set(!gL.displayOff && !OnBatteryOrSaver(gL.pob));
+            gL.player.Set(!gL.displayOff && !OnBatteryOrSaver(LockPob()));
             Dib snap(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
             bool fade = Snapshot(snap);
             if (fade) ShowLayer(snap, 0); else RenderOverlay();
@@ -1475,7 +1481,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             HWND logon = FindWindowW(L"LogonUI Logon Window", nullptr);
             SetWindowPos(gL.video, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             if (logon) SetWindowPos(gL.video, logon, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            gL.player.Set(see && !gL.displayOff && !OnBatteryOrSaver(gL.pob));
+            gL.player.Set(see && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
             if (fade) StartFade(false);
             Log(L"sign-in layout: curtain %ls, video %ls behind LogonUI (%p)", fade ? L"fading out" : L"hidden (no snapshot)", see ? L"playing" : L"paused", logon);
             return 0;
@@ -1492,7 +1498,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (IsEqualGUID(s->PowerSetting, GUID_CONSOLE_DISPLAY_STATE)) gL.displayOff = *(DWORD*)s->Data == 0;
         }
         if (gL.displayOff && gL.shown) gL.player.Unload(); else if (gL.shown) gL.player.Reload();   // standby keeps it loaded (already paused)
-        gL.player.Set(gL.shown && !gL.displayOff && !OnBatteryOrSaver(gL.pob));
+        gL.player.Set(gL.shown && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
         return TRUE;
     case WM_LBUTTONDOWN: case WM_KEYDOWN: if (gL.preview) PostQuitMessage(0); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
@@ -1527,7 +1533,7 @@ static std::wstring RedrawEventName(DWORD sess) { return L"Global\\LiveWallRedra
 static void Activate() {
     gL.startTick = GetTickCount();
     gL.shown = true;
-    gL.player.Set(!gL.displayOff && !OnBatteryOrSaver(gL.pob));
+    gL.player.Set(!gL.displayOff && !OnBatteryOrSaver(LockPob()));
     Log(L"lock: play");
     WeatherRefresh();
     LockShow(true);
