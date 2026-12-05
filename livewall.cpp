@@ -779,6 +779,23 @@ static bool ServiceInstalled() {
     return s != nullptr;
 }
 
+// Lock screen clock styles (tray "Lock clock style"), matched against the user's reference pictures. Sizes are layout
+// units of a 1080-tall screen; the rest are fractions of the digits' cap height. stretch: digits made this much taller
+// the way Apple's tall clock does it, by lengthening their straight middle parts (a "0" becomes a stadium with long
+// straight sides; the curved tops, bottoms and stroke weights stay as designed). width: horizontal scale in %.
+// bold: a square-cornered outline of this width around every digit (heavier, corners stay crisp); round: the same
+// with rounded corners. tone: 0 white, 1 solid tint, 2 light tint,
+// 3 see-through tint (tints take the wallpaper's colour).
+struct ClockLook {
+    const wchar_t* name; int width, weight; double cap, top, stretch, bold, round, track, dot; bool colon, left, dateBelow; int tone;
+};
+static const ClockLook kLooks[] = {
+    {L"Tall",           100, FW_BOLD,   400, 118, 1.70, 0.022, 0.003, 0.010, 0.155, true,  false, false, 1},
+    {L"Rounded",        100, FW_MEDIUM, 150, 112, 1.00, 0.000, 0.042, 0.035, 0.17,  true,  false, true,  2},
+    {L"Compressed",     100, FW_BOLD,   560, 118, 1.65, 0.016, 0.003, 0.030, 0.00,  false, false, false, 3},
+    {L"Classic (left)", 100, FW_NORMAL, 112, 430, 1.00, 0.000, 0.014, 0.030, 0.13,  true,  true,  false, 0},
+};enum { C_STYLE = 50 };
+
 static void ShowMenu(HWND h) {
     bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
     bool lockOn = RegDw(HKEY_CURRENT_USER, APP_KEY, L"LockEnabled", 1);
@@ -800,6 +817,9 @@ static void ShowMenu(HWND h) {
     AppendMenuW(m, MF_STRING | (lockOn ? MF_CHECKED : 0) | (svc ? 0 : MF_GRAYED), C_LOCKON, L"Live lock screen");
     bool depth = RegDw(HKEY_CURRENT_USER, APP_KEY, L"DepthEffect", 1);
     AppendMenuW(m, MF_STRING | (depth ? MF_CHECKED : 0) | (svc ? 0 : MF_GRAYED), C_DEPTH, L"Depth effect (clock behind scenery)");
+    HMENU styles = CreatePopupMenu(); DWORD cs = RegDw(HKEY_CURRENT_USER, APP_KEY, L"ClockStyle", 0);
+    for (int i = 0; i < 4; i++) AppendMenuW(styles, MF_STRING | (DWORD(i) == cs ? MF_CHECKED : 0), C_STYLE + i, kLooks[i].name);
+    AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)styles, L"Lock clock style");
     AppendMenuW(m, MF_STRING, C_SERVICE, svc ? L"Remove lock screen service (admin)" : L"Install lock screen service (admin)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, C_EXIT, L"Exit");
@@ -829,6 +849,7 @@ static void ShowMenu(HWND h) {
     case C_DEPTH: SetDw(L"DepthEffect", !depth); break;   // the lock screen reads it on its next redraw
     case C_SERVICE: ShellExecuteW(nullptr, L"runas", exe.c_str(), svc ? L"--uninstall" : L"--install", nullptr, SW_HIDE); break;
     case C_EXIT: DestroyWindow(h); break;
+    default: if (cmd >= C_STYLE && cmd < C_STYLE + 4) SetDw(L"ClockStyle", cmd - C_STYLE); break;   // the lock screen redraws at once
     }
 }
 
@@ -968,9 +989,51 @@ struct Lock {
     DWORD inputAt = 0, startTick = 0, fadeAt = 0;
     std::vector<uint8_t> depth;   // building mask at screen size (255 = in front of the clock); empty = no depth effect
     int todayX = 0, todayY = 0;   // calendar: centre of today's circle (set while laying out the text)
+    COLORREF tint = RGB(60, 80, 120); double tintL = 0.3;   // the wallpaper's colour behind the clock (SceneTint)
     std::wstring faceBold = L"Segoe UI Variable Display", faceText = L"Segoe UI Variable Text", faceSemi = L"Segoe UI Variable Display Semib";
     int fwBold = FW_SEMIBOLD, fwSemi = FW_NORMAL;
 } gL;
+
+// The tinted clock styles take the wallpaper's most vivid colour (like iPadOS: the sunset on the buildings, not the
+// grey sky): hue and saturation averaged over the whole still, weighted by how saturated each spot is. Whether the
+// clock goes dark or light depends on how light the scene is where the clock sits (upper middle).
+static void SceneTint(Gdiplus::Bitmap* b) {
+    if (!b || b->GetLastStatus() != Gdiplus::Ok) return;
+    Dib d(64, 36); { Gdiplus::Graphics g(d.dc); g.DrawImage(b, 0, 0, 64, 36); } GdiFlush();
+    const int NH = 36; double hw[NH] = {}, hs[NH] = {}, lsum = 0; int ln = 0;   // hue histogram (10 degree bins)
+    for (int y = 0; y < 36; y++) for (int x = 0; x < 64; x++) {
+        uint32_t c = d.px[y * 64 + x]; double r = (c >> 16 & 255) / 255.0, g = (c >> 8 & 255) / 255.0, bl = (c & 255) / 255.0;
+        double mx = std::max({r, g, bl}), mn = std::min({r, g, bl}), l = (mx + mn) / 2, dd = mx - mn;
+        if (y < 18 && x >= 16 && x < 48) { lsum += l; ln++; }
+        if (dd < 1e-6) continue;
+        double s = dd / (1 - fabs(2 * l - 1) + 1e-9), h = mx == r ? fmod((g - bl) / dd + 6, 6.0) : mx == g ? (bl - r) / dd + 2 : (r - g) / dd + 4;
+        double w = s * s * std::clamp(std::min(l, 1 - l) / 0.15, 0.0, 1.0);   // vivid, and not near black or white
+        int k = int(h / 6 * NH) % NH; hw[k] += w; hs[k] += s * w;
+    }
+    gL.tintL = ln ? lsum / ln : 0.3;
+    int best = 0; double bestW = 0;   // the strongest colour (a peak, so opposite colours don't average into a third one)
+    for (int k = 0; k < NH; k++) { double v = hw[(k + NH - 1) % NH] + hw[k] + hw[(k + 1) % NH]; if (v > bestW) { bestW = v; best = k; } }
+    double sw = hw[(best + NH - 1) % NH] + hw[best] + hw[(best + 1) % NH], sv = hs[(best + NH - 1) % NH] + hs[best] + hs[(best + 1) % NH];
+    double h = bestW > 0 ? (best + 0.5) * 6.0 / NH : 3.6, s = sw > 0 ? sv / sw : 0;   // grey scene: grey
+    double c = s, x = c * (1 - fabs(fmod(h, 2.0) - 1)), m = 0.5 - c / 2, rr = 0, gg = 0, bb = 0;   // HSL(h, s, 0.5)
+    switch (int(h) % 6) { case 0: rr = c; gg = x; break; case 1: rr = x; gg = c; break; case 2: gg = c; bb = x; break;
+                          case 3: gg = x; bb = c; break; case 4: rr = x; bb = c; break; default: rr = c; bb = x; }
+    gL.tint = RGB(int((rr + m) * 255 + 0.5), int((gg + m) * 255 + 0.5), int((bb + m) * 255 + 0.5));
+}
+// The tint at lightness L (0..1): its hue, saturation lifted into [s0, s1] (a grey scene stays nearly grey).
+static COLORREF Tone(double L, double s0, double s1) {
+    double r = GetRValue(gL.tint) / 255.0, g = GetGValue(gL.tint) / 255.0, b = GetBValue(gL.tint) / 255.0;
+    double mx = std::max({r, g, b}), mn = std::min({r, g, b}), l = (mx + mn) / 2, d = mx - mn, h = 0, s = 0;
+    if (d > 1e-6) {
+        s = d / (1 - fabs(2 * l - 1) + 1e-9);
+        h = mx == r ? fmod((g - b) / d + 6, 6.0) : mx == g ? (b - r) / d + 2 : (r - g) / d + 4;
+    }
+    s = std::min(s1, std::max(s * 1.4, std::min(s0, s * 4)));
+    double c = (1 - fabs(2 * L - 1)) * s, x = c * (1 - fabs(fmod(h, 2.0) - 1)), m = L - c / 2, rr = 0, gg = 0, bb = 0;
+    switch (int(h) % 6) { case 0: rr = c; gg = x; break; case 1: rr = x; gg = c; break; case 2: gg = c; bb = x; break;
+                          case 3: gg = x; bb = c; break; case 4: rr = x; bb = c; break; default: rr = c; bb = x; }
+    return RGB(int((rr + m) * 255 + 0.5), int((gg + m) * 255 + 0.5), int((bb + m) * 255 + 0.5));
+}
 
 static HFONT MakeFont(const std::wstring& face, int px, int weight) {
     return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face.c_str());
@@ -1060,6 +1123,24 @@ static bool DepthEnabled() {
     std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
     if (!sid.empty()) return RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"DepthEffect", 1) != 0;
     return RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"DepthEffect", 1) != 0;
+}
+
+// The tray's clock style, and whether the user's Windows shows a 24-hour clock (HKU\<sid> from the SYSTEM overlay,
+// whose own locale is not the user's; HKCU for --render).
+static std::wstring UserKey(const wchar_t* sub) {
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    return sid.empty() ? L"" : sid + L"\\" + sub;
+}
+static int ClockStyle() {
+    std::wstring k = UserKey(L"Software\\LiveWall");
+    DWORD v = k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"ClockStyle", 0) : RegDw(HKEY_USERS, k.c_str(), L"ClockStyle", 0);
+    if (const char* e = getenv("LW_STYLE")) v = DWORD(atoi(e));   // --render tests
+    return int(std::min<DWORD>(v, 3));
+}
+static std::wstring UserShortTime() {
+    std::wstring k = UserKey(L"Control Panel\\International");
+    return k.empty() ? RegStr(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortTime", L"HH:mm")
+                     : RegStr(HKEY_USERS, k.c_str(), L"sShortTime", L"HH:mm");
 }
 
 struct LockInfo {
@@ -1250,6 +1331,42 @@ static void LoadDepth(const std::wstring& png, int W, int H) {   // building mas
     for (size_t i = 0; i < gL.depth.size(); i++) gL.depth[i] = uint8_t(d.px[i] >> 8);
 }
 
+// How a digit grows taller (clock styles with stretch > 1): only at heights crossed by upright or slanted strokes, so
+// horizontal strokes (the bar of a 4, the middle of a 3) and the curved tops and bottoms keep their shape and weight,
+// and a "0" becomes a stadium with long straight sides. Returns the extra height (in cap heights) reached at each
+// height 0..1 of the digit (NB+1 steps); total growth is the same for every digit, so they all end at one height.
+static std::vector<float> GrowProfile(HDC dc, wchar_t ch, double capPx, double stemPx, double total) {
+    const int NB = 200; std::vector<float> w(NB, 0.f), out(NB + 1, 0.f);
+    GLYPHMETRICS gm; MAT2 id{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    DWORD n = GetGlyphOutlineW(dc, ch, GGO_GRAY8_BITMAP, &gm, 0, nullptr, &id);
+    if (n != GDI_ERROR && n > 0 && capPx > 0) {
+        std::vector<BYTE> bm(n); GetGlyphOutlineW(dc, ch, GGO_GRAY8_BITMAP, &gm, n, bm.data(), &id);
+        const int pitch = (gm.gmBlackBoxX + 3) & ~3, R = int(gm.gmBlackBoxY);
+        std::vector<int> L(R, -1), Rt(R, -1), widest(R, 0);   // outer edges and widest ink run of each row
+        for (int r = 0; r < R; r++) {
+            int run = 0;
+            for (UINT x = 0; x <= gm.gmBlackBoxX; x++) {
+                bool on = x < gm.gmBlackBoxX && bm[r * pitch + x] > 32;
+                if (on) { if (L[r] < 0) L[r] = int(x); Rt[r] = int(x); run++; } else { widest[r] = std::max(widest[r], run); run = 0; }
+            }
+        }
+        for (int r = 2; r + 2 < R; r++) {
+            double t = (gm.gmptGlyphOrigin.y - r - 0.5) / capPx; if (t < 0.07 || t > 0.93) continue;
+            if (L[r] < 0 || L[r - 2] < 0 || L[r + 2] < 0 || widest[r] > 1.45 * stemPx) continue;   // no ink, or a horizontal stroke
+            // Grow most where the outline runs straight up (the sides of a 0), less where it slants (the flag of a 1)
+            auto upright = [](double slope) { return std::clamp((0.5 - slope) / 0.4, 0.0, 1.0); };
+            double v = (upright(abs(L[r + 2] - L[r - 2]) / 4.0) + upright(abs(Rt[r + 2] - Rt[r - 2]) / 4.0)) / 2;
+            float& cell = w[std::min(NB - 1, int(t * NB))]; cell = std::max(cell, float(std::max(0.15, v * v)));
+        }
+    }
+    std::vector<float> sm(NB, 0.f);   // soften the edges of each band a little: no kinks where a curve meets one
+    for (int i = 0; i < NB; i++) { float a = 0; int c = 0; for (int d = -3; d <= 3; d++) if (i + d >= 0 && i + d < NB) { a += w[i + d]; c++; } sm[i] = a / c; }
+    float sum = 0; for (float v : sm) sum += v;
+    if (sum <= 0) { for (int i = 0; i < NB; i++) sm[i] = 1; sum = float(NB); }   // nothing upright: grow evenly
+    for (int i = 0; i < NB; i++) out[i + 1] = out[i] + float(total) * sm[i] / sum;
+    return out;
+}
+
 // ---------- drawing ----------
 static void DrawOverlay(Dib& out) {
     using namespace Gdiplus;
@@ -1310,66 +1427,107 @@ static void DrawOverlay(Dib& out) {
         for (size_t i = 0; i < n; i++) { int c = m.px[i] >> 8 & 255; if (c) Blend(out.px[i], r, g, b, c * a / 255); }
     };
 
-    // ---------- the big clock: tall condensed SF Pro, solid white, cut by the buildings (depth effect) ----------
+    // ---------- the big clock: one of the tray's styles, cut by the buildings (depth effect) ----------
+    const ClockLook& LK = kLooks[ClockStyle()];
+    int clockX = 0;   // left edge of the digits (left-aligned style: its date sits above them)
     {
-        const int top = K(112), capH = K(350);
-        HFONT probe = MakeFont(gL.faceBold, 1000, gL.fwBold);
+        const int top = K(LK.top), capH = K(LK.cap);
+        HFONT probe = MakeFont(gL.faceBold, 1000, LK.weight);
         HGDIOBJ o = SelectObject(m.dc, probe);
         OUTLINETEXTMETRICW otm{}; otm.otmSize = sizeof otm;
         UINT cap = GetOutlineTextMetricsW(m.dc, sizeof otm, &otm) && otm.otmsCapEmHeight ? otm.otmsCapEmHeight : 700;
         TEXTMETRICW tm; GetTextMetricsW(m.dc, &tm);
         SelectObject(m.dc, o); DeleteObject(probe);
-        int em = capH * 1000 / int(cap);
+        const double natCap = capH / LK.stretch;   // the font's own cap height; the stretch makes up the rest
+        int em = int(natCap * 1000 / int(cap) + 0.5);
         // GDI text at this size has rough edges: take the glyph OUTLINES instead (traced at 4x for sub-pixel
         // precision) and fill them with GDI+ anti-aliasing, so the digits are smooth and sharp
         const int SS = 4;
-        // Tall digits like iPadOS 26: SF Pro Medium narrowed to 44%, then the vertical strokes (thinned by the narrowing) are
-        // thickened back with a pen that only widens sideways, so every stroke has the same weight. The colon is two
-        // round dots (a narrowed colon would be two ovals), with wider spacing around it.
-        HFONT fc = CreateFontW(-em * SS, tm.tmAveCharWidth * em / 1000 * 44 / 100 * SS, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, gL.faceBold.c_str());
-        wchar_t hh[8], mm[8]; swprintf(hh, 8, L"%d", st.wHour % 12 ? st.wHour % 12 : 12); swprintf(mm, 8, L"%02d", st.wMinute);
-        const float bold = capH * 0.035f, dotD = capH * 0.115f, track = capH * 0.12f, colonGap = dotD + capH * 0.13f;
+        HFONT fc = CreateFontW(-em * SS, LK.width == 100 ? 0 : tm.tmAveCharWidth * em / 1000 * LK.width / 100 * SS, 0, 0, LK.weight, 0, 0, 0,
+                               DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, gL.faceBold.c_str());
+        std::wstring fmt = getenv("LW_H24") ? L"HH:mm" : UserShortTime(); bool h24 = fmt.find(L'H') != std::wstring::npos, pad = fmt.find(h24 ? L"HH" : L"hh") != std::wstring::npos;
+        int hour = h24 ? st.wHour : (st.wHour % 12 ? st.wHour % 12 : 12);
+        wchar_t hh[8], mm[8]; swprintf(hh, 8, pad ? L"%02d" : L"%d", hour); swprintf(mm, 8, L"%02d", st.wMinute);
+        const float track = capH * float(LK.track), dotD = capH * float(LK.dot), round = capH * float(LK.round), bold = capH * float(LK.bold);
+        const float colonGap = LK.colon ? dotD + 2 * std::max(track, capH * 0.07f) : capH * 0.10f;
         m.Clear();
         o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_LEFT | TA_BASELINE); SetTextCharacterExtra(m.dc, int(track * SS));
         SIZE sh{}, sm{}; GetTextExtentPoint32W(m.dc, hh, int(wcslen(hh)), &sh); GetTextExtentPoint32W(m.dc, mm, 2, &sm);
         float wh = sh.cx / float(SS) - track, wm = sm.cx / float(SS) - track;   // no tracking after the last digit
-        float x0 = (W - (wh + colonGap + wm)) / 2;
+        float x0 = LK.left ? float(K(300)) : (W - (wh + colonGap + wm)) / 2;
+        clockX = int(x0);
+        std::wstring digs = std::wstring(hh) + mm; const int nH = int(wcslen(hh));
+        std::vector<int> gx;   // left edge of each digit (4x units): which digit a path point belongs to
         BeginPath(m.dc);
-        TextOutW(m.dc, int(x0 * SS), (top + capH) * SS, hh, int(wcslen(hh)));
-        TextOutW(m.dc, int((x0 + wh + colonGap) * SS), (top + capH) * SS, mm, 2);
+        for (int i = 0; i < int(digs.size()); i++) {
+            int x = int((i < nH ? x0 : x0 + wh + colonGap) * SS); SIZE z{};
+            if (i != 0 && i != nH) { GetTextExtentPoint32W(m.dc, digs.c_str() + (i < nH ? 0 : nH), i < nH ? i : i - nH, &z); x += z.cx; }
+            gx.push_back(x); TextOutW(m.dc, x, (top + capH) * SS, &digs[i], 1);
+        }
         EndPath(m.dc);
         SetTextCharacterExtra(m.dc, 0); SelectObject(m.dc, o); DeleteObject(fc);
+        std::vector<std::vector<float>> prof(digs.size());   // each digit's growth (stretch > 1)
+        if (LK.stretch > 1.001) {
+            HFONT fa = CreateFontW(-em, LK.width == 100 ? 0 : tm.tmAveCharWidth * em / 1000 * LK.width / 100, 0, 0, LK.weight, 0, 0, 0,
+                                   DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, gL.faceBold.c_str());
+            HGDIOBJ oa = SelectObject(m.dc, fa);
+            GLYPHMETRICS g1; MAT2 id{{0, 1}, {0, 0}, {0, 0}, {0, 1}}; double stem = natCap * 0.18;   // fallback
+            DWORD n1 = GetGlyphOutlineW(m.dc, L'1', GGO_GRAY8_BITMAP, &g1, 0, nullptr, &id);
+            if (n1 != GDI_ERROR && n1) {   // stem width: the 1's widest ink run a third of the way up
+                std::vector<BYTE> bm(n1); GetGlyphOutlineW(m.dc, L'1', GGO_GRAY8_BITMAP, &g1, n1, bm.data(), &id);
+                int r = g1.gmptGlyphOrigin.y - int(natCap * 0.33), pitch = (g1.gmBlackBoxX + 3) & ~3, c = 0;
+                if (r >= 0 && r < int(g1.gmBlackBoxY)) { for (UINT x = 0; x < g1.gmBlackBoxX; x++) c += bm[r * pitch + x] > 32; if (c) stem = c; }
+            }
+            for (size_t i = 0; i < digs.size(); i++) prof[i] = GrowProfile(m.dc, digs[i], natCap, stem, LK.stretch - 1);
+            SelectObject(m.dc, oa); DeleteObject(fa);
+        }
         int np = GetPath(m.dc, nullptr, nullptr, 0);
         if (np > 0) {
             std::vector<POINT> pt(np); std::vector<BYTE> ty(np); GetPath(m.dc, pt.data(), ty.data(), np);
             std::vector<PointF> gp(np); std::vector<BYTE> gt(np);
+            const double base = (top + capH) * double(SS), unit = natCap * SS;
             for (int i = 0; i < np; i++) {
-                gp[i] = PointF(pt[i].x / float(SS), pt[i].y / float(SS));
+                double h = (base - pt[i].y) / unit, add = 0;   // height in the font's cap heights
+                int gi = 0; while (gi + 1 < int(gx.size()) && pt[i].x >= gx[gi + 1]) gi++;
+                const auto& P = prof[gi];
+                if (!P.empty() && h > 0) { double u = std::min(h, 1.0) * (P.size() - 1); int k = int(u); add = k + 1 < int(P.size()) ? P[k] + (P[k + 1] - P[k]) * (u - k) : P.back(); }
+                gp[i] = PointF(pt[i].x / float(SS), float((base - (h + add) * unit) / SS));
                 BYTE t = ty[i] & ~PT_CLOSEFIGURE;
                 gt[i] = BYTE(t == PT_MOVETO ? PathPointTypeStart : t == PT_LINETO ? PathPointTypeLine : PathPointTypeBezier) |
                         BYTE(ty[i] & PT_CLOSEFIGURE ? PathPointTypeCloseSubpath : 0);
             }
             GraphicsPath path(gp.data(), gt.data(), np, FillModeWinding);
             SolidBrush wb(Color(255, 255, 255, 255));
-            { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.FillPath(&wb, &path); }
-            GdiFlush();
-            const int r = std::max(1, int(bold / 2 + 0.5));   // sideways only: a running max along each row
-            std::vector<uint8_t> row(W);
-            for (int y = std::max(0, top - K(20)); y < std::min(H, top + capH + K(20)); y++) {
-                uint32_t* p = &m.px[size_t(y) * W];
-                for (int x = 0; x < W; x++) row[x] = uint8_t(p[x] >> 8);
-                for (int x = 0; x < W; x++) {
-                    int v = 0; for (int d = std::max(0, x - r); d <= std::min(W - 1, x + r); d++) v = std::max(v, int(row[d]));
-                    p[x] = 0xFF000000u | uint32_t(v) * 0x010101u;
-                }
+            {
+                Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.FillPath(&wb, &path);
+                if (bold > 0) { Pen bp(&wb, 2 * bold); bp.SetLineJoin(LineJoinMiter); bp.SetMiterLimit(2.5f); g.DrawPath(&bp, &path); }   // heavier, crisp corners
+                if (round > 0) { Pen rp(&wb, 2 * round); rp.SetLineJoin(LineJoinRound); g.DrawPath(&rp, &path); }   // rounded corners, heavier
             }
+            GdiFlush();
             Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
             float cx = x0 + wh + colonGap / 2;
-            for (float fy : {0.33f, 0.77f}) g.FillEllipse(&wb, cx - dotD / 2, top + capH * fy - dotD / 2, dotD, dotD);
-        }        AbortPath(m.dc); GdiFlush();
+            if (LK.colon) for (float fy : {0.28f, 0.72f}) g.FillEllipse(&wb, cx - dotD / 2, top + capH * fy - dotD / 2, dotD, dotD);
+        }
+        AbortPath(m.dc); GdiFlush();
+        if (LK.dateBelow) {   // "Sat, 5 Dec  [weather] 31°" under the digits, in the clock's colour
+            wchar_t d[48]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd, d MMM", d, 48, nullptr);
+            HFONT fd = MakeFont(gL.faceBold, K(30), FW_MEDIUM), fw = MakeFont(L"Segoe UI Symbol", K(28), FW_NORMAL);
+            std::wstring a = d, wx = in.wx ? WeatherGlyph(in.code) : L"", t = in.wx ? std::to_wstring(in.temp) + L"\x00B0" : L"";
+            const int gap = K(14), by = top + capH + K(58);
+            SIZE za{}, zw{}, zt{};
+            HGDIOBJ oo = SelectObject(m.dc, fd); GetTextExtentPoint32W(m.dc, a.c_str(), int(a.size()), &za); GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &zt);
+            SelectObject(m.dc, fw); GetTextExtentPoint32W(m.dc, wx.c_str(), int(wx.size()), &zw);
+            int x = (W - (za.cx + (in.wx ? gap * 2 + zw.cx + K(6) + zt.cx : 0))) / 2;
+            SetTextAlign(m.dc, TA_LEFT | TA_BASELINE);
+            SelectObject(m.dc, fd); TextOutW(m.dc, x, by, a.c_str(), int(a.size()));
+            if (in.wx) {
+                x += za.cx + gap * 2; SelectObject(m.dc, fw); TextOutW(m.dc, x, by, wx.c_str(), int(wx.size()));
+                x += zw.cx + K(6); SelectObject(m.dc, fd); TextOutW(m.dc, x, by, t.c_str(), int(t.size()));
+            }
+            SelectObject(m.dc, oo); DeleteObject(fd); DeleteObject(fw); GdiFlush();
+        }
         bool dep = gL.depth.size() == size_t(W) * H && DepthEnabled();
-        const int y0 = std::max(0, top - K(30)), y1 = std::min(H, top + capH + K(30)), BH = std::max(0, y1 - y0);
+        const int y0 = std::max(0, top - K(30)), y1 = std::min(H, top + capH + K(LK.dateBelow ? 80 : 30)), BH = std::max(0, y1 - y0);
         std::vector<uint8_t> cov(size_t(W) * BH);   // what shows of the digits once the scenery is in front
         for (int y = y0; y < y1; y++) for (int x = 0; x < W; x++) {
             size_t i = size_t(y) * W + x; int c = m.px[i] >> 8 & 255;
@@ -1398,17 +1556,25 @@ static void DrawOverlay(Dib& out) {
             for (size_t i = 0; i < cov.size(); i++)
                 if (pid[i] >= 0 && pArea[pid[i]] < 0.15 * gArea[glyphOf[pid[i]]]) cov[i] = 0;
         }
-        for (int y = y0; y < y1; y++)   // solid white (only the anti-aliased edges blend)
+        // Colour: tints follow the wallpaper, dark on a mid or bright scene and light on a dark one (like iPadOS).
+        COLORREF col = RGB(244, 245, 248); int alpha = 255;
+        if (LK.tone == 1) col = gL.tintL > 0.30 ? Tone(0.10, 0.40, 0.60) : Tone(0.82, 0.30, 0.60);
+        else if (LK.tone == 2) col = gL.tintL > 0.70 ? Tone(0.22, 0.35, 0.65) : Tone(0.85, 0.45, 0.75);
+        else if (LK.tone == 3) { col = gL.tintL > 0.30 ? Tone(0.17, 0.35, 0.55) : Tone(0.78, 0.25, 0.45); alpha = 165; }
+        for (int y = y0; y < y1; y++)
             for (int x = 0; x < W; x++) {
                 int c = cov[size_t(y - y0) * W + x]; if (!c) continue;
-                Blend(out.px[size_t(y) * W + x], 244, 245, 248, c);
+                Blend(out.px[size_t(y) * W + x], GetRValue(col), GetGValue(col), GetBValue(col), c * alpha / 255);
             }
     }
-    // ---------- header: lock + short date ----------
+    // ---------- header: lock + short date (styles with their own date place it themselves) ----------
     wchar_t ds[48]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd MMM d", ds, 48, nullptr);
     Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE72E", W / 2, K(44), BOX);
-    Tx(F(20, FW_BOLD), ds, W / 2, K(91), TA_CENTER);
-
+    if (!LK.left && !LK.dateBelow) Tx(F(20, FW_BOLD), ds, W / 2, K(91), TA_CENTER);
+    if (LK.left) {
+        wchar_t dl[64]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd d MMMM", dl, 64, nullptr); _wcsupr(dl);
+        Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top) - K(22), TA_LEFT);
+    }
     // ---------- left column ----------
     const int x0 = K(56), cw = K(168), xr = x0 + cw;
     // calendar
@@ -1776,7 +1942,7 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     // video: dropping an owner to non-topmost drags its owned windows down too, and the fade layer must stay above LogonUI
     RegisterPowerSettingNotification(gL.video, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     RegisterPowerSettingNotification(gL.video, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
-    if (frame != L"-") { gL.player.SetPoster(frame); LoadDepth(MaskFor(frame), m.right - m.left, m.bottom - m.top); }   // still + building mask
+    if (frame != L"-") { gL.player.SetPoster(frame); LoadDepth(MaskFor(frame), m.right - m.left, m.bottom - m.top); SceneTint(gL.player.poster); }   // still + building mask + clock tint
     if (!preview) StillLayer(gL.video, m, gL.player.poster);
     if (!standby) ShowWindow(gL.video, SW_SHOWNOACTIVATE);   // standby stays hidden: UAC prompts use this desktop too
     if (preview) SetForegroundWindow(gL.video);
@@ -1822,6 +1988,7 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
                 bool wm = OverlayWorkMode();
                 if (wm && gL.player.dev) { gL.player.Unload(); Log(L"work mode: lock video unloaded"); }
                 else if (!wm && !gL.player.dev && gL.shown && !gL.displayOff) { gL.player.Reload(); Log(L"work mode off: lock video loaded"); }
+                PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);   // clock style, depth effect
             }
             else PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
             continue;
@@ -2238,10 +2405,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         if (WeatherStale()) WeatherFetch();
         wchar_t prof[MAX_PATH]; ExpandEnvironmentStringsW(L"%USERPROFILE%", prof, MAX_PATH);
         gAILocal = AiRowsFromCswap(RunCapture(nullptr, L"\"" + std::wstring(prof) + L"\\.local\\bin\\cswap.exe\" list --json"));
+        Gdiplus::Bitmap bg(argv[2]); SceneTint(&bg);
         LARGE_INTEGER q0, q1, qf; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
         DrawOverlay(out);
         QueryPerformanceCounter(&q1); Log(L"render: DrawOverlay %.1f ms", (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart);
-        Gdiplus::Bitmap bg(argv[2]); Gdiplus::Bitmap ov(out.w, out.h, out.w * 4, PixelFormat32bppPARGB, (BYTE*)out.px);
+        Gdiplus::Bitmap ov(out.w, out.h, out.w * 4, PixelFormat32bppPARGB, (BYTE*)out.px);
         Gdiplus::Bitmap res(out.w, out.h, PixelFormat32bppARGB);
         { Gdiplus::Graphics g(&res); g.DrawImage(&bg, 0, 0, out.w, out.h); g.DrawImage(&ov, 0, 0, out.w, out.h); }
         CLSID png; UINT n = 0, sz = 0; Gdiplus::GetImageEncodersSize(&n, &sz); std::vector<BYTE> b(sz); auto* ici = (Gdiplus::ImageCodecInfo*)b.data();
