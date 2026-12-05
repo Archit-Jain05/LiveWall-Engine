@@ -1170,13 +1170,18 @@ static bool UserHiveLoaded(const std::wstring& sid) {
     HKEY k; if (RegOpenKeyExW(HKEY_USERS, sid.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
     RegCloseKey(k); return true;
 }
+// LiveWall Settings previews changes before they're saved: it passes them to --render as LW_SET_<name>
+// (empty = the setting removed, i.e. its default).
+static const wchar_t* PreviewValue(const wchar_t* name) { return _wgetenv((std::wstring(L"LW_SET_") + name).c_str()); }
 static DWORD UserSetting(const wchar_t* name, DWORD def) {
+    if (const wchar_t* e = PreviewValue(name)) return *e ? DWORD(wcstoul(e, nullptr, 10)) : def;
     std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
     if (sid.empty()) return RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", name, def);
     if (UserHiveLoaded(sid)) return RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", name, def);
     return RegDw(HKEY_LOCAL_MACHINE, USER_COPY, name, def);
 }
 static std::wstring UserStr(const wchar_t* name, const wchar_t* def) {
+    if (const wchar_t* e = PreviewValue(name)) return *e ? std::wstring(e) : std::wstring(def);
     std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
     if (sid.empty()) return RegStr(HKEY_CURRENT_USER, L"Software\\LiveWall", name, def);
     if (UserHiveLoaded(sid)) return RegStr(HKEY_USERS, sid + L"\\Software\\LiveWall", name, def);
@@ -1510,6 +1515,32 @@ static std::vector<float> GrowProfile(HDC dc, wchar_t ch, double capPx, double s
     return out;
 }
 
+// A rounded rectangle with Apple-style continuous corners (the iOS 7 curve: each corner spans 1.52866 radii), the
+// same shape as the Pulse desktop widgets (Squircle.lua).
+static void Squircle(Gdiplus::GraphicsPath& p, const Gdiplus::RectF& rc, float r) {
+    using Gdiplus::PointF;
+    r = std::min(r, std::min(rc.Width, rc.Height) / 2 / 1.52866483f);
+    struct Seg { bool curve; float a[6]; };
+    static const Seg C[] = {
+        {false, {1.52866483f, 0}},
+        {true, {0.66993427f, 0.06549600f, 1.08849296f, 0, 0.86840694f, 0}},
+        {false, {0.63149399f, 0.07491100f}},
+        {true, {0.07491100f, 0.63149399f, 0.37282392f, 0.16905899f, 0.16905899f, 0.37282392f}},
+        {false, {0.06549600f, 0.66993427f}},
+        {true, {0, 1.52866483f, 0, 0.86840694f, 0, 1.08849296f}},
+    };
+    const float L = rc.X, T = rc.Y, R = rc.X + rc.Width, B = rc.Y + rc.Height;
+    const float corners[4][6] = {{R, T, 1, 0, 0, 1}, {R, B, 0, 1, -1, 0}, {L, B, -1, 0, 0, -1}, {L, T, 0, -1, 1, 0}};
+    auto pt = [&](const float* c, float a, float b) { return PointF(c[0] - a * r * c[2] + b * r * c[4], c[1] - a * r * c[3] + b * r * c[5]); };
+    PointF cur(L + 1.52866483f * r, T);
+    for (auto& c : corners)
+        for (auto& sg : C) {
+            if (!sg.curve) { PointF n = pt(c, sg.a[0], sg.a[1]); p.AddLine(cur, n); cur = n; }
+            else { PointF e = pt(c, sg.a[0], sg.a[1]), c1 = pt(c, sg.a[2], sg.a[3]), c2 = pt(c, sg.a[4], sg.a[5]); p.AddBezier(cur, c1, c2, e); cur = e; }
+        }
+    p.CloseFigure();
+}
+
 // ---------- drawing ----------
 static void DrawOverlay(Dib& out) {
     using namespace Gdiplus;
@@ -1556,7 +1587,8 @@ static void DrawOverlay(Dib& out) {
     }
     const bool imgOk = !imgPath.empty() && GetFileAttributesW(imgPath.c_str()) != INVALID_FILE_ATTRIBUTES;
     const bool right = WidgetsRight();
-    const double colW = 168, colGap = 36, margin = 56, top0 = 90, bottom = 1040, gapY = 26;
+    const double colW = 168, colGap = 52, margin = 60, top0 = 96, bottom = 1030, gapY = 44;
+    const double pad = 16, cardR = 22;   // each widget sits on a card: black, white edge, continuous corners
     auto heightOf = [&](int b) -> double {
         switch (b) {
         case W_CAL: return 172;
@@ -1584,7 +1616,7 @@ static void DrawOverlay(Dib& out) {
     if (!lay.empty()) {   // soft dark fade from the widgets' edge so they read over bright neon (no card)
         const int sx = K(620 + (cols - 1) * (colW + colGap)), flat = K(250 + (cols - 1) * (colW + colGap));
         for (int x = 0; x < std::min(sx, W); x++) {
-            double f = x < flat ? 1.0 : 1.0 - double(x - flat) / (sx - flat); int a = int(150 * pow(f, 1.3));
+            double f = x < flat ? 1.0 : 1.0 - double(x - flat) / (sx - flat); int a = int(80 * pow(f, 1.3));
             int px = right ? W - 1 - x : x;
             for (int y = 0; y < H; y++) Blend(out.px[size_t(y) * W + px], 0, 0, 0, a);
         }
@@ -1879,7 +1911,7 @@ static void DrawOverlay(Dib& out) {
                 ghCells[lv - L'0'].push_back(RectF(x0 + c * pitch, gy + r * pitch, cell, cell));
             }
             break; }
-        case W_IMAGE: img = true; imgRect = RectF(float(x0), float(Y(0)), float(cw), float(cw)); break;
+        case W_IMAGE: img = true; imgRect = RectF(float(K(bx - pad)), float(K(by - pad)), float(K(colW + 2 * pad)), float(K(colW + 2 * pad))); break;
         }
     }
     auto roundRect = [](GraphicsPath& p, const RectF& r, float rad) {
@@ -1889,6 +1921,12 @@ static void DrawOverlay(Dib& out) {
     };
 
     // ---------- passes (back to front) ----------
+    auto cardOf = [&](const Placed& pl) {
+        return RectF(float(K(pl.x - pad)), float(K(pl.y - pad)), float(K(colW + 2 * pad)), float(K(heightOf(pl.id) + 2 * pad)));
+    };
+    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+               for (auto& pl : lay) if (pl.id != W_IMAGE) { GraphicsPath p; Squircle(p, cardOf(pl), float(K(cardR))); g.FillPath(&b, &p); } },
+         0, 0, 0, 165);                                                                                     // card: black
     if (img) {   // the user's picture (cropped square, made by LiveWall Settings), rounded corners
         Bitmap src(imgPath.c_str());
         if (src.GetLastStatus() == Ok) {
@@ -1896,7 +1934,7 @@ static void DrawOverlay(Dib& out) {
             Dib pic(iw, iw);
             { Graphics g(pic.dc); g.SetInterpolationMode(InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.DrawImage(&src, 0, 0, iw, iw); }
             m.Clear();
-            { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255)); GraphicsPath p; roundRect(p, imgRect, float(K(22))); g.FillPath(&b, &p); }
+            { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255)); GraphicsPath p; Squircle(p, imgRect, float(K(cardR))); g.FillPath(&b, &p); }
             GdiFlush();
             for (int y = 0; y < iw; y++) for (int x = 0; x < iw; x++) {
                 int sx = ix + x, sy = iy + y; if (sx < 0 || sy < 0 || sx >= W || sy >= H) continue;
@@ -1906,6 +1944,10 @@ static void DrawOverlay(Dib& out) {
             }
         }
     }
+    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
+               Pen e(Color(255, 255, 255, 255), float(std::max(1.0, 1.2 * k)));
+               for (auto& pl : lay) { GraphicsPath p; Squircle(p, cardOf(pl), float(K(cardR))); g.DrawPath(&e, &p); } },
+         255, 255, 255, 150);                                                                               // card edge: white
     if (analog) {
         pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
                    g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 255, 255, 255, 30);                   // clock face, frosted glass
