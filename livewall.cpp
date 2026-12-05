@@ -30,6 +30,8 @@
 #include <d3d10.h>
 #include <winhttp.h>
 #include <string>
+#include <memory>
+#include <functional>
 #include <vector>
 #include <map>
 #include <cstdint>
@@ -1189,7 +1191,9 @@ static std::wstring UserStr(const wchar_t* name, const wchar_t* def) {
 }
 static void MirrorUserSettings(const std::wstring& sid) {
     if (sid.empty() || !UserHiveLoaded(sid)) return;
-    static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes"};
+    static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes", L"AnalogFace",
+                                    L"ImageSlideMinutes2", L"ImageSlideMinutes3", L"ImageSlideMinutes4", L"WidgetRows", L"WidgetColorMode", L"WidgetColor",
+                                    L"ClockFormat", L"Greeting", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor"};
     std::wstring uk = sid + L"\\Software\\LiveWall";
     for (auto n : names) {
         DWORD v = 0, sz = sizeof v;
@@ -1197,7 +1201,7 @@ static void MirrorUserSettings(const std::wstring& sid) {
             RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_DWORD, &v, sizeof v);
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);   // not set: the default applies
     }
-    for (auto n : {L"WidgetOrder", L"GitHubUser"}) {
+    for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName"}) {
         std::wstring v = RegStr(HKEY_USERS, uk, n);
         if (!v.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2));
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);
@@ -1228,7 +1232,12 @@ static COLORREF ClockColorSetting() { return UserSetting(L"ClockColor", CLR_INVA
 static DWORD WidgetMask() { return UserSetting(L"Widgets", 0x3F); }
 // Tray "Lock screen widgets > Right side": the widget column on the right edge instead of the left.
 static bool WidgetsRight() { return UserSetting(L"WidgetsRight", 0) != 0; }
-static std::wstring UserShortTime() {
+static int WidgetSide() {   // 0 left, 1 right, 2 top, 3 bottom; before that setting existed, WidgetsRight
+    const DWORD v = UserSetting(L"WidgetsSide", 99);
+    return v <= 3 ? int(v) : WidgetsRight() ? 1 : 0;
+}
+static std::wstring UserShortTime() {   // LiveWall's 12/24-hour choice, else the user's Windows format
+    switch (UserSetting(L"ClockFormat", 0)) { case 1: return L"h:mm tt"; case 2: return L"HH:mm"; }
     std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
     if (sid.empty()) return RegStr(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortTime", L"HH:mm");
     if (UserHiveLoaded(sid)) return RegStr(HKEY_USERS, sid + L"\\Control Panel\\International", L"sShortTime", L"HH:mm");
@@ -1237,7 +1246,7 @@ static std::wstring UserShortTime() {
 
 struct LockInfo {
     bool wx = false; int temp = 0, code = 0, hi = 0, lo = 0, dCode[4]{}, dHi[4]{}, dLo[4]{};
-    struct Row { std::wstring name; int pct, trend; };   // trend: 1 ahead of pace, -1 behind, 0 unknown
+    struct Row { std::wstring name; int pct, trend; std::wstring acct; int five = -1; long long fiveAt = 0, weekAt = 0; bool active = false; };   // trend: 1 ahead of pace, -1 behind
     std::vector<Row> ai;
     struct Dev { wchar_t glyph; int level; bool charging; };
     std::vector<Dev> dev;
@@ -1269,12 +1278,18 @@ static void GatherInfo(LockInfo& in) {
     if (swscanf(w.c_str(), L"%d,%d,%d,%d;%d,%d,%d;%d,%d,%d;%d,%d,%d;%d,%d,%d", &in.temp, &in.code, &in.hi, &in.lo,
                 &in.dCode[0], &in.dHi[0], &in.dLo[0], &in.dCode[1], &in.dHi[1], &in.dLo[1], &in.dCode[2], &in.dHi[2], &in.dLo[2],
                 &in.dCode[3], &in.dHi[3], &in.dLo[3]) == 16) in.wx = true;
-    std::wstring a = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"AIRows"); if (a.empty()) a = gAILocal;
+    std::wstring a = gAILocal; if (a.empty()) a = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"AIRows");   // --render: its own fresh reading
     for (size_t p = 0; p < a.size();) {   // name \x1F pct \x1F trend \x1E ...
         size_t e = a.find(L'\x1E', p); if (e == std::wstring::npos) e = a.size();
         std::wstring r = a.substr(p, e - p); p = e + 1;
         size_t f1 = r.find(L'\x1F'), f2 = f1 == std::wstring::npos ? f1 : r.find(L'\x1F', f1 + 1);
-        if (f2 != std::wstring::npos) in.ai.push_back({r.substr(0, f1), _wtoi(r.c_str() + f1 + 1), _wtoi(r.c_str() + f2 + 1)});
+        if (f2 == std::wstring::npos) continue;
+        LockInfo::Row row{r.substr(0, f1), _wtoi(r.c_str() + f1 + 1), _wtoi(r.c_str() + f2 + 1)};
+        std::vector<std::wstring> x;   // the newer fields, when there
+        for (size_t q = r.find(L'\x1F', f2 + 1); q != std::wstring::npos;) { size_t q2 = r.find(L'\x1F', q + 1); x.push_back(r.substr(q + 1, q2 == std::wstring::npos ? std::wstring::npos : q2 - q - 1)); q = q2; }
+        if (x.size() >= 5) { row.acct = x[0]; row.five = _wtoi(x[1].c_str()); row.fiveAt = _wtoi64(x[2].c_str()); row.weekAt = _wtoi64(x[3].c_str()); row.active = x[4] == L"1"; }
+        else if (row.name.rfind(L"Claude ", 0) == 0) { row.acct = row.name.substr(7); row.name = L"Claude"; }
+        in.ai.push_back(row);
     }
     std::wstring cx = PulseStr(L"CodexWeek"); if (!cx.empty()) in.ai.push_back({L"Codex", _wtoi(cx.c_str()), 0});
     if (in.ai.size() > 3) in.ai.resize(3);
@@ -1357,7 +1372,7 @@ static bool WeatherFetch() {
 }
 // ---------- GitHub: the last 13 weeks of public contributions (the profile's calendar page, as the Pulse card), 1 h ----------
 static std::wstring gGitHubLocal;
-struct GitHubInfo { bool ok = false; std::wstring levels; int sum = 0, best = 0, year = 0; };
+struct GitHubInfo { bool ok = false; std::wstring levels; int weeks = 0, sum = 0, best = 0, year = 0, repos = -1; };   // sum, best: the last 13 weeks   // levels[day * weeks + week]
 static bool GitHubStale() {
     std::wstring at = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHubAt");
     return gGitHubLocal.empty() && (at.empty() || time(nullptr) - _wtoi64(at.c_str()) > 3600);
@@ -1387,27 +1402,31 @@ static bool GitHubFetch() {
         days.push_back({r, c, atoi(lv.c_str()), id}); maxC = std::max(maxC, c);
     }
     if (days.empty()) { Log(L"github: no calendar for %ls (%u bytes)", user.c_str(), (unsigned)h.size()); return false; }
-    std::wstring levels(7 * 13, L' '); int sum = 0, best = 0;
+    const int NW = maxC + 1;   // weeks, oldest first (about 53: the last year)
+    std::wstring levels(size_t(7) * NW, L' '); int sum = 0, best = 0;
     for (auto& d : days) {
-        int col = d.c - (maxC - 12); if (col < 0 || d.r < 0 || d.r > 6) continue;
-        levels[d.r * 13 + col] = wchar_t(L'0' + std::clamp(d.lv, 0, 4));
-        int n = count.count(d.id) ? count[d.id] : 0; sum += n; best = std::max(best, n);
+        int col = d.c; if (col < 0 || d.r < 0 || d.r > 6) continue;
+        levels[size_t(d.r) * NW + col] = wchar_t(L'0' + std::clamp(d.lv, 0, 4));
+        int n = count.count(d.id) ? count[d.id] : 0; if (col >= NW - 13) { sum += n; best = std::max(best, n); }
     }
     int year = 0; size_t y = h.find("in the last year");
     if (y != std::string::npos) { size_t q = h.rfind("contribution", y); size_t s0 = h.find_last_of("0123456789", q);
         if (s0 != std::string::npos) { size_t s1 = s0; while (s1 > 0 && (isdigit((unsigned char)h[s1 - 1]) || h[s1 - 1] == ',')) s1--;
             std::string num; for (size_t i = s1; i <= s0; i++) if (h[i] != ',') num += h[i]; year = atoi(num.c_str()); } }
-    std::wstring v = levels + L"|" + std::to_wstring(sum) + L"|" + std::to_wstring(best) + L"|" + std::to_wstring(year);
+    int repos = -1; std::string u = HttpGet(L"api.github.com", L"/users/" + user);
+    size_t rp = u.find("\"public_repos\":"); if (rp != std::string::npos) repos = atoi(u.c_str() + rp + 15);
+    std::wstring v = levels + L"|" + std::to_wstring(sum) + L"|" + std::to_wstring(best) + L"|" + std::to_wstring(year) + L"|" + std::to_wstring(repos);
     std::wstring at = std::to_wstring(time(nullptr));
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHub", REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2)) != ERROR_SUCCESS) gGitHubLocal = v;
     else RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHubAt", REG_SZ, at.c_str(), DWORD((at.size() + 1) * 2));
     return true;
 }
 static GitHubInfo GitHubData() {
-    GitHubInfo g; std::wstring v = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHub"); if (v.empty()) v = gGitHubLocal;
-    if (v.size() < 7 * 13 + 1 || UserStr(L"GitHubUser", L"").empty()) return g;
-    g.levels = v.substr(0, 7 * 13);
-    swscanf(v.c_str() + 7 * 13, L"|%d|%d|%d", &g.sum, &g.best, &g.year);
+    GitHubInfo g; std::wstring v = gGitHubLocal; if (v.empty()) v = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHub");
+    size_t bar = v.find(L'|');   // levels (7 rows x weeks), then |sum|best|year
+    if (bar == std::wstring::npos || bar < 7 * 8 || bar % 7 || UserStr(L"GitHubUser", L"").empty()) return g;
+    g.levels = v.substr(0, bar); g.weeks = int(bar / 7);
+    swscanf(v.c_str() + bar, L"|%d|%d|%d|%d", &g.sum, &g.best, &g.year, &g.repos);
     g.ok = true; return g;
 }
 
@@ -1420,20 +1439,48 @@ static const wchar_t* WeatherGlyph(int code) {   // WMO code -> Segoe UI Symbol
     return L"\x2602";                                         // drizzle / rain / showers
 }
 
+static const wchar_t* WeatherText(int code) {   // WMO code -> a word or two
+    if (code == 0) return L"Clear";
+    if (code <= 2) return L"Partly cloudy";
+    if (code == 3) return L"Cloudy";
+    if (code == 45 || code == 48) return L"Fog";
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return L"Snow";
+    if (code >= 95) return L"Thunderstorm";
+    if (code >= 51 && code <= 57) return L"Drizzle";
+    return L"Rain";
+}
+
 // ---------- AI limits: Claude accounts from cswap (run as the user by the service) ----------
+// "2026-12-06T05:10:00.27+05:30" -> Unix time; 0 when unreadable
+static long long IsoEpoch(const std::string& s) {
+    int Y, M, D, h, mi, sec; if (sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &mi, &sec) != 6) return 0;
+    tm t{}; t.tm_year = Y - 1900; t.tm_mon = M - 1; t.tm_mday = D; t.tm_hour = h; t.tm_min = mi; t.tm_sec = sec;
+    long long e = _mkgmtime(&t); if (e < 0) return 0;
+    size_t z = s.find_first_of("Z+-", 19);   // the zone, after the seconds
+    if (z != std::string::npos && s[z] != 'Z') { int oh = 0, om = 0; sscanf(s.c_str() + z + 1, "%d:%d", &oh, &om); e -= (s[z] == '-' ? -1 : 1) * (oh * 3600LL + om * 60); }
+    return e;
+}
 static std::wstring AiRowsFromCswap(const std::string& js) {
     std::wstring rows;
     for (size_t p = JsonKey(js, "email", 0); p != std::string::npos; ) {
         size_t next = JsonKey(js, "email", p);
         size_t q = js.find('"', p + 1); std::string email = js.substr(p + 1, q == std::string::npos ? 0 : q - p - 1);
-        std::wstring name;   // "architjain2005@..." -> "Archit": local part up to a dot/digit, 6 letters
-        for (char ch : email) { if (ch == '@' || ch == '.' || isdigit((unsigned char)ch) || name.size() >= 6) break; name += wchar_t(name.empty() ? toupper(ch) : ch); }
-        size_t sev = JsonKey(js, "sevenDay", p);
-        if (sev != std::string::npos && (next == std::string::npos || sev < next)) {
+        std::wstring acct;   // "binoli.shah@..." -> "binoli.shah", as the Pulse card shows it
+        for (char ch : email) { if (ch == '@') break; acct += wchar_t((unsigned char)ch); }
+        auto in = [&](size_t k) { return k != std::string::npos && (next == std::string::npos || k < next); };
+        auto str = [&](size_t k) { size_t e = js.find('"', k + 1); return in(k) && e != std::string::npos ? js.substr(k + 1, e - k - 1) : std::string(); };
+        size_t act = JsonKey(js, "active", p), fh = JsonKey(js, "fiveHour", p), sev = JsonKey(js, "sevenDay", p);
+        if (in(sev)) {
             auto pct = JsonNums(js, "pct", sev);
             size_t ah = JsonKey(js, "aheadOfPace", sev);
-            int trend = ah != std::string::npos && (next == std::string::npos || ah < next) ? (js.compare(ah, 4, "true") ? -1 : 1) : 0;
-            if (!pct.empty()) rows += L"Claude " + name + L"\x1F" + std::to_wstring(int(lround(pct[0]))) + L"\x1F" + std::to_wstring(trend) + L"\x1E";
+            int trend = in(ah) ? (js.compare(ah, 4, "true") ? -1 : 1) : 0;
+            int five = -1; long long fiveAt = 0;
+            if (in(fh)) { auto fp = JsonNums(js, "pct", fh); if (!fp.empty()) five = int(lround(fp[0])); fiveAt = IsoEpoch(str(JsonKey(js, "resetsAt", fh))); }
+            long long weekAt = IsoEpoch(str(JsonKey(js, "resetsAt", sev)));
+            // Claude \x1F week % \x1F pace \x1F account \x1F 5-hour % \x1F its reset \x1F week reset \x1F active
+            if (!pct.empty()) rows += L"Claude\x1F" + std::to_wstring(int(lround(pct[0]))) + L"\x1F" + std::to_wstring(trend) + L"\x1F" + acct + L"\x1F" +
+                                      std::to_wstring(five) + L"\x1F" + std::to_wstring(fiveAt) + L"\x1F" + std::to_wstring(weekAt) + L"\x1F" +
+                                      (in(act) && !js.compare(act, 4, "true") ? L"1" : L"0") + L"\x1E";
         }
         p = next;
     }
@@ -1554,71 +1601,111 @@ static void DrawOverlay(Dib& out) {
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
     // ---------- widget layout: the user's widgets in the user's order (LiveWall Settings). A column that runs out of
     // height continues in a second one beside it. Layout units (a 1080-tall screen). ----------
-    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_GITHUB, W_IMAGE, W_COUNT };
-    static const wchar_t* wNames[W_COUNT] = {L"calendar", L"weather", L"ai", L"music", L"battery", L"analog", L"github", L"image"};
-    std::vector<int> order;   // shown widgets, first to last
+    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_GITHUB, W_IMAGE, W_IMAGE2, W_IMAGE3, W_IMAGE4, W_QUOTE, W_COUNT };
+    static const wchar_t* wNames[W_COUNT] = {L"calendar", L"weather", L"ai", L"music", L"battery", L"analog", L"github", L"image", L"image2", L"image3", L"image4", L"quote"};
+    auto isImage = [](int id) { return id >= W_IMAGE && id <= W_IMAGE4; };
+    struct Want { int id, cw, rh, rgb = -1; };   // a shown widget, its size in grid cells (columns x rows), its own colour (0xRRGGBB)
+    std::vector<Want> order;           // first to last
     {
-        std::wstring spec = UserStr(L"WidgetOrder", L"");   // "github:1,calendar:0,...": every widget in order, 1 = shown
-        if (spec.empty()) { DWORD mask = WidgetMask(); for (int b = 0; b < 6; b++) if (mask >> b & 1) order.push_back(b); }   // tray-era bits
+        std::wstring spec = UserStr(L"WidgetOrder", L"");   // "github:1:2x1,calendar:0:1x1,...": every widget in order, 1 = shown, its size
+        if (spec.empty()) { DWORD mask = WidgetMask(); for (int b = 0; b < 6; b++) if (mask >> b & 1) order.push_back({b, 1, 1}); }   // tray-era bits
         for (size_t p = 0; p < spec.size();) {
             size_t e = spec.find(L',', p); if (e == std::wstring::npos) e = spec.size();
             std::wstring it = spec.substr(p, e - p); p = e + 1;
-            size_t c = it.find(L':'); std::wstring id = it.substr(0, c);
-            if (c != std::wstring::npos && it.substr(c + 1) == L"0") continue;
-            for (int b = 0; b < W_COUNT; b++) if (id == wNames[b]) order.push_back(b);
+            std::vector<std::wstring> f;
+            for (size_t q = 0;;) { size_t c = it.find(L':', q); f.push_back(it.substr(q, c == std::wstring::npos ? std::wstring::npos : c - q)); if (c == std::wstring::npos) break; q = c + 1; }
+            if (f.size() > 1 && f[1] == L"0") continue;
+            int cw = 1, rh = 1;
+            if (f.size() > 2 && f[2].size() == 3) { cw = std::clamp(f[2][0] - L'0', 1, 2); rh = std::clamp(f[2][2] - L'0', 1, 2); }
+            int rgb = -1; if (f.size() > 3 && f[3].size() == 6) rgb = int(wcstoul(f[3].c_str(), nullptr, 16));
+            for (int b = 0; b < W_COUNT; b++) if (f[0] == wNames[b]) order.push_back({b, cw, rh, rgb});
         }
     }
     const GitHubInfo gh = GitHubData();
-    // the image widget: the pictures added in LiveWall Settings (framed squares it renders into slides\), one at a
-    // time, the one for this interval of local time (the hour by default); before any were added, widget-image.png
-    std::wstring imgPath = gL.profile.empty() ? L"" : gL.profile + L"\\AppData\\Local\\LiveWall\\widget-image.png";
-    if (!gL.profile.empty()) {   // pictures added in LiveWall Settings: their framed squares, in order
-        std::wstring dir = gL.profile + L"\\AppData\\Local\\LiveWall\\slides\\";
+    // Image widgets (up to four): each shows the pictures added for it in LiveWall Settings (framed, in slides\,
+    // slides2\, ...): the first only, or in turn, one per interval of local time (ImageSlideMinutes<n>, the hour by
+    // default; 0 = keep to the first). The first widget, before any were added: widget-image.png.
+    std::wstring imgPaths[4];
+    for (int n = 0; n < 4 && !gL.profile.empty(); n++) {
+        const std::wstring sfx = n ? std::to_wstring(n + 1) : L"", dir = gL.profile + L"\\AppData\\Local\\LiveWall\\slides" + sfx + L"\\";
         std::vector<std::wstring> slides; WIN32_FIND_DATAW fd;
         HANDLE fh = FindFirstFileW((dir + L"*.png").c_str(), &fd);
         if (fh != INVALID_HANDLE_VALUE) { do slides.push_back(dir + fd.cFileName); while (FindNextFileW(fh, &fd)); FindClose(fh); }
         std::sort(slides.begin(), slides.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
-        if (!slides.empty()) {
-            FILETIME lt; SystemTimeToFileTime(&st, &lt);   // st: local time now
-            ULONGLONG minutes = (ULARGE_INTEGER{{lt.dwLowDateTime, lt.dwHighDateTime}}.QuadPart / 600000000ULL);
-            ULONGLONG every = std::max<DWORD>(1, UserSetting(L"ImageSlideMinutes", 60));
-            imgPath = slides[size_t((minutes / every) % slides.size())];
+        if (slides.empty()) {
+            const std::wstring old = gL.profile + L"\\AppData\\Local\\LiveWall\\widget-image.png";
+            if (!n && GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES) imgPaths[n] = old;
+            continue;
         }
-    }
-    const bool imgOk = !imgPath.empty() && GetFileAttributesW(imgPath.c_str()) != INVALID_FILE_ATTRIBUTES;
-    const bool right = WidgetsRight();
-    const double colW = 168, colGap = 52, margin = 60, top0 = 96, bottom = 1030, gapY = 44;
-    const double pad = 16, cardR = 22;   // each widget sits on a card: black, white edge, continuous corners
-    auto heightOf = [&](int b) -> double {
+        const DWORD every = UserSetting((L"ImageSlideMinutes" + sfx).c_str(), 60);
+        FILETIME lt; SystemTimeToFileTime(&st, &lt);   // st: local time now
+        const ULONGLONG minutes = ULARGE_INTEGER{{lt.dwLowDateTime, lt.dwHighDateTime}}.QuadPart / 600000000ULL;
+        imgPaths[n] = every ? slides[size_t((minutes / every) % slides.size())] : slides[0];
+    }    
+    // Where the widgets go (LiveWall Settings): left or right, in columns two cells wide and 5 or 6 rows tall, a
+    // full column continuing in another beside it; or top or bottom, in a band two rows tall across the screen,
+    // centred. Every widget is whole cells (1x1, 2x1, 1x2, 2x2), so two of one size are always exactly the same size;
+    // each goes in the first free place that fits, in the user's order. Layout units.
+    const int side = WidgetSide();
+    const bool right = side == 1, band = side >= 2;
+    const int ROWS = UserSetting(L"WidgetRows", 5) == 6 ? 6 : 5, MAXG = 3;   // 5 or 6 rows in the same height: all scales
+    const double span5 = 5 * 170 + 4 * 16, U = span5 / (ROWS + (ROWS - 1) * 16.0 / 170), G = U * 16 / 170;
+    const double margin = 60, top0 = 84, pad = 16 * U / 170, groupW = 2 * U + G, bandH = 2 * U + G;
+    auto has = [&](int b) {   // widgets with nothing to show take no place
         switch (b) {
-        case W_CAL: return 172;
-        case W_WX: return 156;
-        case W_AI: return in.ai.empty() ? 0 : 18 + 19.0 * (in.ai.size() - 1);
-        case W_MUSIC: return 54;
-        case W_BATT: return in.dev.empty() ? 0 : 62 + 80.0 * ((in.dev.size() - 1) / 2);
-        case W_ANALOG: return 156;
-        case W_GITHUB: return gh.ok ? 112 : 0;
-        case W_IMAGE: return imgOk ? colW : 0;
+        case W_AI: return !in.ai.empty();
+        case W_BATT: return !in.dev.empty();
+        case W_GITHUB: return gh.ok;
+        case W_IMAGE: case W_IMAGE2: case W_IMAGE3: case W_IMAGE4: return !imgPaths[b - W_IMAGE].empty();
         }
-        return 0;
+        return true;
     };
-    struct Placed { int id; double x, y; };
-    std::vector<Placed> lay; int cols = 0;
+    struct Placed { int id; double x, y, w, h; int cw, rh, rgb, g; };   // its card (layout units), size in cells, own colour, column
+    std::vector<Placed> lay; int groups = 0; double shiftY = 0;          // shiftY: a band at the top moves the clock down
     {
-        double y = top0; int col = 0;
-        for (int b : order) {
-            double hgt = heightOf(b); if (hgt <= 0) continue;
-            if (y + hgt > bottom && y > top0) { col++; y = top0; }
-            double x = right ? W / k - margin - colW - col * (colW + colGap) : margin + col * (colW + colGap);
-            lay.push_back({b, x, y}); y += hgt + gapY; cols = col + 1;
+        const int RR = band ? 2 : ROWS, CC = band ? std::max(2, int((W / k - 2 * margin + G) / (U + G))) : 2, GG = band ? 1 : MAXG;
+        std::vector<char> occ(size_t(GG) * RR * CC, 0);
+        auto at = [&](int g, int r, int c) -> char& { return occ[(size_t(g) * RR + r) * CC + c]; };
+        for (auto& wt : order) {
+            if (!has(wt.id)) continue;
+            bool done = false;
+            for (int g = 0; g < GG && !done; g++)
+                for (int a = 0; a < (band ? CC : RR) && !done; a++)        // a band fills column by column, a column row by row
+                    for (int b = 0; b < (band ? RR : CC) && !done; b++) {
+                        const int r = band ? b : a, c = band ? a : b;
+                        if (r + wt.rh > RR || c + wt.cw > CC) continue;
+                        bool free = true;
+                        for (int dr = 0; dr < wt.rh; dr++) for (int dc = 0; dc < wt.cw; dc++) free = free && !at(g, r + dr, c + dc);
+                        if (!free) continue;
+                        for (int dr = 0; dr < wt.rh; dr++) for (int dc = 0; dc < wt.cw; dc++) at(g, r + dr, c + dc) = 1;
+                        lay.push_back({wt.id, double(c), double(r), wt.cw * U + (wt.cw - 1) * G, wt.rh * U + (wt.rh - 1) * G, wt.cw, wt.rh, wt.rgb, g});
+                        groups = std::max(groups, g + 1); done = true;
+                    }
         }
+        int usedC = 0; for (auto& p : lay) usedC = std::max(usedC, int(p.x) + p.cw);
+        const double bandW = usedC * U + (usedC - 1) * G, bx = (W / k - bandW) / 2, by = side == 2 ? top0 : H / k - 40 - bandH;
+        for (auto& p : lay) {   // cells -> places
+            const double gx = band ? bx : right ? W / k - margin - groupW - p.g * (groupW + G) : margin + p.g * (groupW + G);
+            p.x = gx + p.x * (U + G); p.y = (band ? by : top0) + p.y * (U + G);
+        }
+        if (band && side == 2 && !lay.empty()) shiftY = bandH + G;
     }
-    if (!lay.empty()) {   // soft dark fade from the widgets' edge so they read over bright neon (no card)
-        const int sx = K(620 + (cols - 1) * (colW + colGap)), flat = K(250 + (cols - 1) * (colW + colGap));
-        for (int x = 0; x < std::min(sx, W); x++) {
-            double f = x < flat ? 1.0 : 1.0 - double(x - flat) / (sx - flat); int a = int(80 * pow(f, 1.3));
-            int px = right ? W - 1 - x : x;
-            for (int y = 0; y < H; y++) Blend(out.px[size_t(y) * W + px], 0, 0, 0, a);
+    const double span = !band && groups ? groups * groupW + (groups - 1) * G : 0;   // the columns' width
+    if (!lay.empty()) {   // a soft dark fade from the widgets' edge (the cards themselves carry the contrast)
+        if (band) {
+            const int sy = K(top0 + bandH + 260), flat = K(top0 + bandH * 0.6);
+            for (int yy = 0; yy < std::min(sy, H); yy++) {
+                const double fa = yy < flat ? 1.0 : 1.0 - double(yy - flat) / (sy - flat); const int a = int(60 * pow(fa, 1.3));
+                uint32_t* row = out.px + size_t(side == 2 ? yy : H - 1 - yy) * W;
+                for (int x = 0; x < W; x++) Blend(row[x], 0, 0, 0, a);
+            }
+        } else {
+            const int sx = K(margin + span + 300), flat = K(margin + span * 0.6);
+            for (int x = 0; x < std::min(sx, W); x++) {
+                const double fa = x < flat ? 1.0 : 1.0 - double(x - flat) / (sx - flat); const int a = int(60 * pow(fa, 1.3));
+                const int px = right ? W - 1 - x : x;
+                for (int y = 0; y < H; y++) Blend(out.px[size_t(y) * W + px], 0, 0, 0, a);
+            }
         }
     }
     std::vector<HFONT> fonts;
@@ -1627,17 +1714,18 @@ static void DrawOverlay(Dib& out) {
     // text items: ink 0 = white, 1 = muted white, 2 = black (on white shapes). align: TA_LEFT/RIGHT/CENTER on the
     // baseline, or BOX = centred in a box around (x, y) (icon glyphs)
     const UINT BOX = 0xFFFF;
-    struct T { HFONT f; std::wstring s; int x, y; UINT align; int ink; };
-    std::vector<T> texts;
-    auto Tx = [&](HFONT f, const std::wstring& s, int x, int y, UINT al, int ink = 0) { texts.push_back({f, s, x, y, al, ink}); };
+    struct T { HFONT f; std::wstring s; int x, y; UINT align; int ink; uint32_t rgb; bool card; };   // ink 3: its own colour (rgb); card: on a widget
+    std::vector<T> texts; bool onCard = false;
+    auto Tx = [&](HFONT f, const std::wstring& s, int x, int y, UINT al, int ink = 0, uint32_t rgb = 0) { texts.push_back({f, s, x, y, al, ink, rgb, onCard}); };
     auto Fit = [&](HFONT f, std::wstring s, int maxw) {
         HGDIOBJ o = SelectObject(m.dc, f); SIZE z;
         auto wid = [&](const std::wstring& t) { GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); return int(z.cx); };
         if (wid(s) > maxw) { while (s.size() > 1 && wid(s + L"\x2026") > maxw) s.pop_back(); s += L"\x2026"; }
         SelectObject(m.dc, o); return s; };
-    auto drawTexts = [&](int ink) {   // ink -1: everything except black (for the shadow)
+    auto drawTexts = [&](int ink, uint32_t rgb = 0, int card = -1) {   // ink -1: all but black (the shadow); 3: in colour rgb; card: 0 off, 1 on widgets
         for (auto& t : texts) {
-            if (ink < 0 ? t.ink == 2 : t.ink != ink) continue;
+            if (ink < 0 ? t.ink == 2 : t.ink != ink || (ink == 3 && t.rgb != rgb)) continue;
+            if (card >= 0 && t.card != (card == 1)) continue;
             HGDIOBJ o = SelectObject(m.dc, t.f);
             int x = t.x, y = t.y; UINT al = t.align;
             if (al == BOX) {   // centre the actual ink on (x, y): one glyph by its black box, digits by width + cap height
@@ -1665,7 +1753,7 @@ static void DrawOverlay(Dib& out) {
     const ClockLook& LK = kLooks[ClockStyle()];
     int clockX = 0;   // left edge of the digits (left-aligned style: its date sits above them)
     {
-        const int top = K(LK.top), capH = K(LK.cap);
+        const int top = K(LK.top + shiftY), capH = K(LK.cap);
         HFONT probe = MakeFont(gL.faceBold, 1000, LK.weight);
         HGDIOBJ o = SelectObject(m.dc, probe);
         OUTLINETEXTMETRICW otm{}; otm.otmSize = sizeof otm;
@@ -1688,7 +1776,7 @@ static void DrawOverlay(Dib& out) {
         o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_LEFT | TA_BASELINE); SetTextCharacterExtra(m.dc, int(track * SS));
         SIZE sh{}, sm{}; GetTextExtentPoint32W(m.dc, hh, int(wcslen(hh)), &sh); GetTextExtentPoint32W(m.dc, mm, 2, &sm);
         float wh = sh.cx / float(SS) - track, wm = sm.cx / float(SS) - track;   // no tracking after the last digit
-        float x0 = LK.left ? float(K(right || !cols ? 110 : margin + cols * (colW + colGap) - colGap + 76)) : (W - (wh + colonGap + wm)) / 2;   // left style: clear of the widgets
+        float x0 = LK.left ? float(K(side != 0 || !groups ? 110 : margin + span + 76)) : (W - (wh + colonGap + wm)) / 2;   // left style: clear of the widgets
         clockX = int(x0);
         std::wstring digs = std::wstring(hh) + mm; const int nH = int(wcslen(hh));
         std::vector<int> gx;   // left edge of each digit (4x units): which digit a path point belongs to
@@ -1807,198 +1895,637 @@ static void DrawOverlay(Dib& out) {
     // ---------- header: lock + short date (styles with their own date place it themselves) ----------
     wchar_t ds[48]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd MMM d", ds, 48, nullptr);
     Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE72E", W / 2, K(44), BOX);
-    if (!LK.left && !LK.dateBelow) Tx(F(20, FW_BOLD), ds, W / 2, K(91), TA_CENTER);
+    if (!LK.left && !LK.dateBelow) Tx(F(20, FW_BOLD), ds, W / 2, K(91 + shiftY), TA_CENTER);
     if (LK.left) {
         wchar_t dl[64]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd d MMMM", dl, 64, nullptr); _wcsupr(dl);
-        Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top + LK.cap + 34), TA_LEFT);   // under the digits
+        Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top + LK.cap + 34 + shiftY), TA_LEFT);   // under the digits
     }
-    // ---------- widgets, each at its place in the layout (bx, by: its top-left corner, layout units) ----------
-    HFONT fSm = F(12, FW_MEDIUM), fSmB = F(12, FW_BOLD), fWx = F(16, FW_NORMAL, L"Segoe UI Symbol"), fWxS = F(13.5, FW_NORMAL, L"Segoe UI Symbol");
-    HFONT fIco = F(16, FW_NORMAL, L"Segoe Fluent Icons"), fAn = F(13, FW_MEDIUM);
-    const int rr = K(28), ar = K(77); const float sw = float(4.5 * k);
-    struct Ring { int cx, cy; size_t dev; }; std::vector<Ring> rings;           // battery
-    struct Tri { float x, y; bool up; }; std::vector<Tri> tris;                // AI pace
-    std::vector<RectF> ghCells[5];                                             // GitHub, by level
-    bool cal = false, music = false, analog = false, img = false;
-    int tcx = 0, tcy = 0, acx = 0, acy = 0; RectF imgRect;
-    for (auto& pl : lay) {
-        const double bx = pl.x, by = pl.y;
-        auto Y = [&](double v) { return K(by + v); };
-        const int x0 = K(bx), xr = K(bx + colW), cw = xr - x0;
-        switch (pl.id) {
-        case W_CAL: {
-            cal = true;
-            HFONT fLbl = F(11.5, FW_BOLD), fWk = F(10, FW_BOLD), fNum = F(11.5, FW_MEDIUM), fNumB = F(11.5, FW_BOLD);
-            wchar_t mon[32]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM", mon, 32, nullptr); _wcsupr(mon);
-            Tx(fLbl, mon, x0 + K(3), Y(14), TA_LEFT);
-            DWORD fdw = 6; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&fdw, 2);
-            int first = (fdw + 1) % 7;   // LOCALE: 0=Mon..6=Sun -> 0=Sun..6=Sat
-            SYSTEMTIME d1 = st; d1.wDay = 1; FILETIME ft; SystemTimeToFileTime(&d1, &ft); FileTimeToSystemTime(&ft, &d1);
-            int startCol = (d1.wDayOfWeek - first + 7) % 7;
-            static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-            int days = mdays[st.wMonth - 1] + (st.wMonth == 2 && (st.wYear % 4 == 0 && (st.wYear % 100 || st.wYear % 400 == 0)));
-            double colWd = cw / 7.0;
-            for (int i = 0; i < 7; i++) {
-                int dow = (first + i) % 7;
-                wchar_t nm[16]; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTESTDAYNAME1 + (dow + 6) % 7, nm, 16); nm[1] = 0;
-                Tx(fWk, nm, x0 + int(colWd * (i + 0.5)), Y(36), TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
-            }
-            for (int d = 1; d <= days; d++) {
-                int idx = startCol + d - 1, col = idx % 7, row = idx / 7, dow = (first + col) % 7;
-                wchar_t n[4]; swprintf(n, 4, L"%d", d);
-                int cx = x0 + int(colWd * (col + 0.5)), byy = Y(60 + row * 22);
-                if (d == st.wDay) Tx(fNumB, n, cx, byy, TA_CENTER, 2);
-                else Tx(fNum, n, cx, byy, TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
-            }
-            int idx = startCol + st.wDay - 1;
-            gL.todayX = x0 + int(colWd * (idx % 7 + 0.5)); gL.todayY = Y(60 + idx / 7 * 22) - K(3.8);
-            break; }
-        case W_WX:
-            if (in.wx) {
-                Tx(F(35, FW_NORMAL), std::to_wstring(in.temp) + L"\x00B0", x0, Y(41), TA_LEFT);
-                Tx(fWx, WeatherGlyph(in.code), xr, Y(16), TA_RIGHT);
-                Tx(fSm, L"\x2191" + std::to_wstring(in.hi) + L"\x00B0", xr, Y(32), TA_RIGHT);
-                Tx(fSm, L"\x2193" + std::to_wstring(in.lo) + L"\x00B0", xr, Y(47), TA_RIGHT);
-                for (int i = 0; i < 4; i++) {
-                    SYSTEMTIME dd = st; FILETIME ft; SystemTimeToFileTime(&dd, &ft);
-                    ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}}; u.QuadPart += ULONGLONG(i + 1) * 864000000000ULL;
-                    ft = {u.LowPart, u.HighPart}; FileTimeToSystemTime(&ft, &dd);
-                    wchar_t dn[16]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &dd, L"ddd", dn, 16, nullptr);
-                    int byy = Y(78 + i * 25);
-                    Tx(fSm, dn, x0, byy, TA_LEFT);
-                    Tx(fWxS, WeatherGlyph(in.dCode[i]), x0 + K(46), byy, TA_LEFT);
-                    Tx(fSm, std::to_wstring(in.dLo[i]), xr - K(33), byy, TA_RIGHT, 1);
-                    Tx(fSmB, std::to_wstring(in.dHi[i]) + L"\x00B0", xr, byy, TA_RIGHT);
-                }
-            } else Tx(fSm, L"Weather unavailable", x0, Y(41), TA_LEFT, 1);
-            break;
-        case W_AI:   // weekly %, a triangle when the pace is known (up = using it faster than the week allows)
-            for (size_t i = 0; i < in.ai.size(); i++) {
-                int byy = Y(14 + i * 19);
-                Tx(fSm, in.ai[i].name, x0 + K(11), byy, TA_LEFT);
-                Tx(fSm, std::to_wstring(in.ai[i].pct) + L"%", xr, byy, TA_RIGHT);
-                if (in.ai[i].trend) tris.push_back({float(x0 + K(1)), float(byy - K(4)), in.ai[i].trend > 0});
-            }
-            break;
-        case W_MUSIC: {
-            music = true; tcx = x0 + K(22); tcy = Y(28);
-            Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE8D6", tcx, tcy, BOX, 2);
-            int tx = x0 + K(54);
-            if (!in.song.empty()) {
-                Tx(fSm, Fit(fSm, in.song, xr - tx), tx, Y(24), TA_LEFT);
-                HFONT fA = F(11, FW_NORMAL); Tx(fA, Fit(fA, in.artist, xr - tx), tx, Y(40), TA_LEFT, 1);
-            } else { Tx(fSm, L"Not  playing", tx, Y(24), TA_LEFT, 1); Tx(F(11, FW_NORMAL), L"Spotify", tx, Y(40), TA_LEFT, 1); }
-            break; }
-        case W_BATT:   // rings, two to a row
-            for (size_t i = 0; i < in.dev.size(); i++) {
-                Ring r{x0 + K(i % 2 ? 122 : 42), Y(33 + 80.0 * (i / 2)), i}; rings.push_back(r);
-                Tx(fIco, std::wstring(1, in.dev[i].glyph), r.cx, r.cy, BOX);
-            }
-            break;
-        case W_ANALOG:
-            analog = true; acx = x0 + K(84); acy = Y(80);
-            for (int n = 1; n <= 12; n++) {
-                double ang = (n * 30 - 90) * 3.14159265 / 180;
-                Tx(fAn, std::to_wstring(n), acx + int(cos(ang) * ar * 0.76), acy + int(sin(ang) * ar * 0.76), BOX);
-            }
-            break;
-        case W_GITHUB: {   // 13 weeks x 7 days, GitHub's greens; the quarter's total
-            Tx(fSmB, L"GitHub", x0, Y(11), TA_LEFT);
-            Tx(fSm, std::to_wstring(gh.sum) + L" in 13 weeks", xr, Y(11), TA_RIGHT, 1);
-            const float pitch = cw / 13.0f, cell = pitch - float(2.6 * k), gy = float(Y(22));
-            for (int r = 0; r < 7; r++) for (int c = 0; c < 13; c++) {
-                wchar_t lv = gh.levels[r * 13 + c]; if (lv < L'0' || lv > L'4') continue;
-                ghCells[lv - L'0'].push_back(RectF(x0 + c * pitch, gy + r * pitch, cell, cell));
-            }
-            break; }
-        case W_IMAGE: img = true; imgRect = RectF(float(K(bx - pad)), float(K(by - pad)), float(K(colW + 2 * pad)), float(K(colW + 2 * pad))); break;
+    // ---------- a greeting under the clock: for the time of day, put a different way each day ----------
+    if (UserSetting(L"Greeting", 1)) {
+        std::wstring name = UserStr(L"GreetingName", L"");   // else the first name on the user's profile folder
+        if (name.empty() && !gL.profile.empty()) { name = gL.profile.substr(gL.profile.find_last_of(L'\\') + 1); name = name.substr(0, name.find(L' ')); }
+        static const wchar_t* GR[6][4] = {
+            {L"Still up, {n}? Don't forget to rest.", L"Burning the midnight oil, {n}?", L"The world's asleep, {n}. Make it count, then get some rest.", L"Late one tonight, {n}. Go easy on yourself."},
+            {L"Up with the sun, {n}. Good morning.", L"Good morning, {n}. A fresh start awaits.", L"Rise and shine, {n}. Today's a blank page.", L"Early start, {n}? The quiet hours are yours."},
+            {L"Good morning, {n}. Hope today treats you well.", L"Welcome back, {n}. Let's make this morning count.", L"Morning, {n}. Coffee first, then conquer.", L"Hello again, {n}. Here's to a productive morning."},
+            {L"Welcome back, {n}. Hope you're having a great afternoon.", L"Good afternoon, {n}. Keep the momentum going.", L"Afternoon, {n}. You're halfway there.", L"Hey {n}, hope your afternoon is going smoothly."},
+            {L"Good evening, {n}. Time to slow down a little.", L"Welcome back, {n}. Hope your evening is a calm one.", L"Evening, {n}. You've earned a break.", L"Good evening, {n}. How did today go?"},
+            {L"Good night, {n}. Rest well when you're done.", L"Welcome back, {n}. The day's nearly done.", L"Night, {n}. Tomorrow's another good one.", L"Winding down, {n}? You did well today."},
+        };
+        const int hr = st.wHour, part = hr < 5 ? 0 : hr < 8 ? 1 : hr < 12 ? 2 : hr < 17 ? 3 : hr < 21 ? 4 : 5;
+        FILETIME lt; SystemTimeToFileTime(&st, &lt);
+        const ULONGLONG dayNo = ULARGE_INTEGER{{lt.dwLowDateTime, lt.dwHighDateTime}}.QuadPart / 864000000000ULL;
+        std::wstring g = GR[part][(dayNo + part) % 4];
+        const size_t at = g.find(L"{n}");
+        if (at != std::wstring::npos) {
+            if (!name.empty()) g.replace(at, 3, name);
+            else { size_t from = at; while (from > 0 && g[from - 1] == L' ') from--; g.erase(from, at + 3 - from); }   // no name: "Good morning."
         }
+        HFONT fg = F(19, FW_MEDIUM);
+        if (LK.left) Tx(fg, g, clockX + K(4), K(LK.top + LK.cap + 34 + 38 + shiftY), TA_LEFT);
+        else if (LK.dateBelow) Tx(fg, g, W / 2, K(LK.top + shiftY) + K(LK.cap) + K(58 + 44), TA_CENTER);
+        else Tx(fg, g, W / 2, K(LK.top + LK.cap + shiftY + 54), TA_CENTER);
     }
+    // ---------- widgets: each draws itself for its size. Inside a card everything follows the Pulse desktop widgets:
+    // their fonts, colours, rings and the places of things within the card, in Pulse's own units (a 1x1 card is 120
+    // there, a 2x1 251 wide), so a 2x1 calendar or a 2x2 AI card is the desktop card, larger. Sizes the desktop doesn't
+    // have are built from the same parts. Where the cards go is the lock screen's own grid (above). ----------
+    const double f = U / 120.0;                                      // a Pulse unit in layout units
+    const double cardR = 17 * f;
+    const wchar_t* SYM = L"Segoe UI Symbol"; const wchar_t* ICO = L"Segoe Fluent Icons";
+    // Colours (LiveWall Settings): colourful (each widget its own: Pulse's colours, or one the user picked), black and
+    // white, or one colour for every widget. Every coloured part goes through paint: one pass per colour.
+    // The cards' background (LiveWall Settings): Pulse's black, a dark shade of the wallpaper's colour, or the user's
+    // colour. On a light one the widgets' text and lines turn dark.
+    const DWORD bgMode = UserSetting(L"WidgetBg", 0);
+    const COLORREF bgRef = bgMode == 1 ? Tone(0.13, 0.30, 0.55) : bgMode == 2 ? COLORREF(UserSetting(L"WidgetBgColor", 0x202020)) : RGB(0, 0, 0);
+    const bool lightCard = (GetRValue(bgRef) * 299 + GetGValue(bgRef) * 587 + GetBValue(bgRef) * 114) / 1000 > 150;
+    const uint32_t cardInk = lightCard ? 0x1C1C1E : 0xEDEEF0, cardMuted = lightCard ? 0x5A5E66 : 0x969BA4, cardLine = lightCard ? 0x000000 : 0xFFFFFF;
+    auto R8 = [](uint32_t c) { return int(c >> 16 & 255); }; auto G8 = [](uint32_t c) { return int(c >> 8 & 255); }; auto B8 = [](uint32_t c) { return int(c & 255); };
+    struct Paint { int mode; uint32_t rgb; };                        // 0 Pulse's colours, 1 the card's ink, 2 this colour (0xRRGGBB)
+    const DWORD cmode = UserSetting(L"WidgetColorMode", 0);          // 0 colourful, 1 black and white, 2 one colour
+    const DWORD cref = UserSetting(L"WidgetColor", 0xFF840A);        // a COLORREF (0x00BBGGRR), like the clock's
+    const uint32_t solid = (cref & 255) << 16 | (cref >> 8 & 255) << 8 | (cref >> 16 & 255);
+    auto paintOf = [&](const Placed& pl) -> Paint {
+        if (cmode == 1) return {1, cardInk};   // black and white: white on dark cards, near-black on light ones
+        if (cmode == 2) return {2, solid};
+        if (pl.rgb >= 0) return {2, uint32_t(pl.rgb)};
+        return {0, 0};
+    };
+    auto accentOf = [&](const Placed& pl) { Paint p = paintOf(pl); return p.mode ? p.rgb : 0x0A84FFu; };   // Pulse blue
+    auto onColour = [](uint32_t rgb) { return ((rgb >> 16) * 299 + (rgb >> 8 & 255) * 587 + (rgb & 255) * 114) / 1000 > 165 ? 2 : 0; };   // text on it: black or white
+    std::map<uint32_t, std::vector<std::function<void(Graphics&)>>> paint;   // 0xAARRGGBB -> shapes in that colour
+    auto add = [&](uint32_t rgb, int alpha, std::function<void(Graphics&)> fn) { paint[uint32_t(alpha) << 24 | (rgb & 0xFFFFFF)].push_back(std::move(fn)); };
+    auto disc = [&](uint32_t rgb, int x, int y, int r) { add(rgb, 255, [=](Graphics& g) { SolidBrush b(Color(255, 255, 255, 255)); g.FillEllipse(&b, x - r, y - r, 2 * r, 2 * r); }); };
+    auto arc = [&](uint32_t rgb, int x, int y, int r, float sw, int pct) {
+        add(rgb, 255, [=](Graphics& g) { Pen p(Color(255, 255, 255, 255), sw); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+                                         g.DrawArc(&p, float(x - r), float(y - r), float(2 * r), float(2 * r), -90.f, std::max(1.5f, float(std::min(100, pct)) * 3.6f)); });
+    };
+    struct Circle { int cx, cy, r; float sw; }; std::vector<Circle> tracks;   // ring tracks and empty battery places
+    std::vector<RectF> barTrack, barFill, hair, ghEmpty;                       // bars; hairlines; GitHub's empty days
+    std::vector<std::pair<PointF, PointF>> drops;                              // rain under the weather cloud
+    float ghR = 2.f;
+    bool music = false, analog = false, aMinNums = false;
+    std::vector<std::pair<RectF, std::wstring>> pics;   // image widgets: card, picture
+    int tcx = 0, tcy = 0, tcr = 0, acx = 0, acy = 0, ar = 0, aFace = 0; uint32_t aAccent = 0xFF9F0A, aAccent2 = 0xFF3B26;
+    auto aFace0 = [&] { return UserSetting(L"AnalogFace", 0) == 1; };
+    auto TW = [&](HFONT fo, const std::wstring& t) { HGDIOBJ o = SelectObject(m.dc, fo); SIZE z{}; GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); SelectObject(m.dc, o); return int(z.cx); };
+    auto bar = [&](double x, double y, double w, double h, double from, double to) {   // layout units; from/to: 0..1 along it
+        from = std::clamp(from, 0.0, 1.0); to = std::clamp(to, from, 1.0);
+        const double fw = std::max(w * (to - from), h);   // at least a dot
+        barTrack.push_back(RectF(float(K(x)), float(K(y)), float(K(w)), float(std::max(1, K(h)))));
+        barFill.push_back(RectF(float(K(x + std::min(w * from, w - fw))), float(K(y)), float(K(fw)), float(std::max(1, K(h)))));
+    };
+    auto dayName = [&](int ahead) {   // "Mon" for the day `ahead` days from today
+        SYSTEMTIME dd = st; FILETIME ft; SystemTimeToFileTime(&dd, &ft);
+        ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}}; u.QuadPart += ULONGLONG(ahead) * 864000000000ULL;
+        ft = {u.LowPart, u.HighPart}; FileTimeToSystemTime(&ft, &dd);
+        wchar_t dn[32]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &dd, L"ddd", dn, 32, nullptr); return std::wstring(dn);
+    };
+    auto deg = [](int t) { return std::to_wstring(t) + L"\x00B0"; };
+    auto thousands = [](int n) { std::wstring r = std::to_wstring(n); for (int i = int(r.size()) - 3; i > 0; i -= 3) r.insert(size_t(i), L","); return r; };
+    auto left = [](long long at) -> std::wstring {   // time to a reset: "3h 31m", "1d 3h", "45m"; a dash when unknown or past
+        const long long sec = at - (long long)time(nullptr); if (at <= 0 || sec <= 0) return L"\x2014";
+        const long long d = sec / 86400, h = sec % 86400 / 3600, mi = sec % 3600 / 60;
+        return d ? std::to_wstring(d) + L"d " + std::to_wstring(h) + L"h" : h ? std::to_wstring(h) + L"h " + std::to_wstring(mi) + L"m" : std::to_wstring(std::max(1LL, mi)) + L"m";
+    };
+    std::wstring city;   // the Pulse weather card's place name
+    if (!gL.profile.empty()) {
+        wchar_t c[64] = L"";
+        GetPrivateProfileStringW(L"Variables", L"City", L"", c, 64, (gL.profile + L"\\Documents\\Rainmeter\\Skins\\Pulse\\Weather\\Weather.ini").c_str());
+        city = c;
+    }
+    onCard = true;
+    for (auto& pl : lay) {
+        const double cx = pl.x + pad, cy = pl.y + pad, cw = pl.w - 2 * pad, ch = pl.h - 2 * pad;   // the content box (clock, music)
+        const bool wide = pl.cw == 2, tall = pl.rh == 2;
+        const double LW = pl.w / f;                                                                // the card's width in Pulse units
+        auto X = [&](double v) { return K(cx + v); };
+        auto Y = [&](double v) { return K(cy + v); };
+        auto DX = [&](double v) { return K(pl.x + v * f); };                                        // Pulse units, from the card's corner
+        auto DY = [&](double v) { return K(pl.y + v * f); };
+        auto DP = [&](double pt, int w, const wchar_t* face = nullptr) { return F(pt * 4.0 / 3.0 * f, w, face); };   // a Pulse font size
+        auto DT = [&](double top, double pt) { return DY(top + 1.27 * pt); };    // a Pulse text's top -> its baseline
+        auto DM = [&](double mid, double pt) { return DY(mid + 0.467 * pt); };   // a line centred on mid -> its baseline
+        auto hairAt = [&](double y) { hair.push_back(RectF(float(DX(14)), float(DY(y)), float(K((LW - 28) * f)), float(std::max(1.0, k)))); };
+        const int xr = K(cx + cw);
+        const Paint pt = paintOf(pl); const uint32_t accent = accentOf(pl);
+        switch (pl.id) {
+        case W_CAL: {   // Pulse calendar: the weekday in blue, the date big and bold, month and year; a month on the bigger sizes
+            wchar_t wd[32], my[48];
+            GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd", wd, 32, nullptr);
+            GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM yyyy", my, 48, nullptr);
+            auto grid = [&](double x0, double px, double yHead, double y0, double py, double hPt, double dPt, double dotR) {   // centres
+                DWORD fdw = 6; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&fdw, 2);
+                const int first = (fdw + 1) % 7;   // LOCALE: 0=Mon..6=Sun -> 0=Sun..6=Sat
+                SYSTEMTIME d1 = st; d1.wDay = 1; FILETIME ft; SystemTimeToFileTime(&d1, &ft); FileTimeToSystemTime(&ft, &d1);
+                const int startCol = (d1.wDayOfWeek - first + 7) % 7;
+                static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+                const int days = mdays[st.wMonth - 1] + (st.wMonth == 2 && (st.wYear % 4 == 0 && (st.wYear % 100 || st.wYear % 400 == 0)));
+                HFONT fH = DP(hPt, FW_MEDIUM), fD = DP(dPt, FW_MEDIUM);
+                for (int i = 0; i < 7; i++) {
+                    const int dow = (first + i) % 7;
+                    wchar_t nm[16]; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTESTDAYNAME1 + (dow + 6) % 7, nm, 16); nm[1] = 0;
+                    Tx(fH, nm, DX(x0 + px * i), DY(yHead), BOX, 1);
+                }
+                for (int d = 1; d <= days; d++) {
+                    const int idx = startCol + d - 1, col = idx % 7, row = idx / 7, dow = (first + col) % 7;
+                    const int x = DX(x0 + px * col), y = DY(y0 + py * row);
+                    if (d == st.wDay) disc(accent, x, y, K(dotR * f));
+                    if (d == st.wDay) Tx(fD, std::to_wstring(d), x, y, BOX, 3, onColour(accent) == 2 ? 0x000000u : 0xFFFFFFu);   // on the dot
+                    else Tx(fD, std::to_wstring(d), x, y, BOX, dow == 0 || dow == 6 ? 1 : 0);
+                }
+            };
+            Tx(DP(8, FW_MEDIUM), wd, DX(14), DT(12, 8), TA_LEFT, 3, accent);
+            Tx(DP(36, FW_BOLD), std::to_wstring(st.wDay), DX(10), DT(23.1, 36), TA_LEFT);
+            if (wide && tall) {                                              // Pulse "Large"
+                Tx(DP(8, FW_NORMAL), my, DX(LW - 13), DT(12, 8), TA_RIGHT, 1);
+                grid(30, 32, 96, 118, 22, 7, 8.5, 9.5);
+            } else {
+                Tx(DP(8, FW_NORMAL), my, DX(14), DT(90, 8), TA_LEFT, 1);
+                if (wide) grid(121, 18, 17, 34, 14.5, 6.5, 7, 7);           // Pulse "Small"
+                else if (tall) grid(17, 14.3, 124, 143, 17, 6.5, 7, 6.5);
+            }
+            break; }
+        case W_WX: {   // Pulse weather: the place, an icon, the temperature big and bold, the condition, high and low
+            if (!in.wx) { Tx(DP(7.5, FW_NORMAL), L"Weather unavailable", DX(14), DT(12, 7.5), TA_LEFT, 1); break; }
+            const bool day = st.wHour >= 6 && st.wHour < 18;
+            auto icon = [&](int code, double x, double y, double size, bool now) {   // Segoe Fluent: sun or moon, a cloud; bolt, snow or drops under it
+                const wchar_t* sun = now && !day ? L"\xE708" : L"\xE706";
+                if (code == 0) { Tx(DP(size, FW_NORMAL, ICO), sun, DX(x), DY(y), BOX); return; }
+                if (code <= 2) Tx(DP(size * 0.55, FW_NORMAL, ICO), sun, DX(x + size * 0.42), DY(y - size * 0.38), BOX);
+                Tx(DP(size, FW_NORMAL, ICO), L"\xE753", DX(x), DY(y), BOX);
+                const double under = y + size * 0.78;
+                if (code >= 95) Tx(DP(size * 0.5, FW_NORMAL, ICO), L"\xE945", DX(x), DY(under), BOX);
+                else if ((code >= 71 && code <= 77) || code == 85 || code == 86) Tx(DP(size * 0.5, FW_NORMAL, SYM), L"\x2744", DX(x), DY(under), BOX);
+                else if (code >= 51)
+                    for (int i = -1; i <= 1; i++) {
+                        const double dx = x + i * size * 0.32, d0 = under - size * 0.18;
+                        drops.push_back({PointF(float(DX(dx + size * 0.06)), float(DY(d0))), PointF(float(DX(dx - size * 0.06)), float(DY(d0 + size * 0.36)))});
+                    }
+            };
+            auto now = [&](double iconX) {
+                if (!city.empty()) Tx(DP(8, FW_MEDIUM), city, DX(14), DT(12, 8), TA_LEFT, 1);
+                icon(in.code, iconX, 31, 18, true);
+                Tx(DP(26, FW_BOLD), deg(in.temp), DX(11), DT(25.6, 26), TA_LEFT);
+                Tx(DP(7.5, FW_NORMAL), WeatherText(in.code), DX(14), DT(70, 7.5), TA_LEFT, 1);
+                HFONT fh = DP(8, FW_MEDIUM); int x = DX(14); const int y = DT(90, 8);
+                const std::pair<std::wstring, int> hl[] = {{L"H ", 1}, {deg(in.hi) + L"   ", 0}, {L"L ", 1}, {deg(in.lo), 0}};
+                for (auto& part : hl) { Tx(fh, part.first, x, y, TA_LEFT, part.second); x += TW(fh, part.first); }
+            };
+            HFONT fDay = DP(7, FW_MEDIUM), fHi = DP(8, FW_MEDIUM), fLo = DP(7.5, FW_NORMAL);
+            if (wide && !tall) {                                             // now, then four days in columns
+                now(93);
+                for (int i = 0; i < 4; i++) {
+                    const double x = 145 + 27 * i;
+                    Tx(fDay, dayName(i + 1), DX(x), DM(17, 7), TA_CENTER, 1);
+                    icon(in.dCode[i], x, 46, 11, false);
+                    Tx(fHi, deg(in.dHi[i]), DX(x), DM(76, 8), TA_CENTER);
+                    Tx(fLo, deg(in.dLo[i]), DX(x), DM(93, 7.5), TA_CENTER, 1);
+                }
+            } else if (tall) {                                               // now, then four days in rows (2x2: with their ranges)
+                now(wide ? LW - 27 : 93);
+                hairAt(112);
+                int mn = in.dLo[0], mx = in.dHi[0];
+                for (int i = 0; i < 4; i++) { mn = std::min(mn, in.dLo[i]); mx = std::max(mx, in.dHi[i]); }
+                for (int i = 0; i < 4; i++) {
+                    const double mid = 133 + 31 * i;
+                    Tx(fHi, dayName(i + 1), DX(14), DM(mid, 8), TA_LEFT, 1);
+                    icon(in.dCode[i], wide ? 62 : 58, mid, 10, false);
+                    if (wide) {
+                        Tx(fLo, deg(in.dLo[i]), DX(100), DM(mid, 7.5), TA_RIGHT, 1);
+                        bar(pl.x + 108 * f, pl.y + (mid - 2) * f, (LW - 108 - 46) * f, 4 * f,
+                            double(in.dLo[i] - mn) / std::max(1, mx - mn), double(in.dHi[i] - mn) / std::max(1, mx - mn));
+                    } else Tx(fLo, deg(in.dLo[i]), DX(84), DM(mid, 7.5), TA_RIGHT, 1);
+                    Tx(fHi, deg(in.dHi[i]), DX(LW - 14), DM(mid, 8), TA_RIGHT);
+                }
+            } else now(93);
+            break; }
+        case W_AI: {   // Pulse AI limits: per account, a ring for the 5-hour and the weekly limit (blue, yellow from 60 %, red
+                       // towards 100), the time to each reset; the active account has a blue dot
+            const size_t n = std::min<size_t>(in.ai.size(), 3);
+            auto usage = [&](int pct) -> uint32_t {
+                if (pt.mode) return pt.rgb;
+                if (pct < 60) return 0x0A84FF;
+                const double t = std::clamp((pct - 85) / 15.0, 0.0, 1.0);
+                return 0xFF0000u | uint32_t(204 + (69 - 204) * t) << 8 | uint32_t(58 * t);
+            };
+            auto ring = [&](double x, double y, double r, double sw, int pct, double numPt) {
+                tracks.push_back({DX(x), DY(y), K(r * f), float(sw * f * k)});
+                if (pct >= 0) { arc(usage(pct), DX(x), DY(y), K(r * f), float(sw * f * k), pct); Tx(DP(numPt, FW_BOLD), std::to_wstring(pct), DX(x), DY(y), BOX); }
+                else Tx(DP(numPt, FW_BOLD), L"\x2014", DX(x), DY(y), BOX, 1);
+            };
+            auto who = [&](const LockInfo::Row& a, double x, double base, double size, double maxW, int ink) {   // the account; a dot when active
+                HFONT fo = DP(size, FW_NORMAL); double tx = x;
+                if (a.active) { disc(accent, DX(x + 3.5), DY(base - 0.467 * size), std::max(2, K(3.5 * f))); tx += 11; }
+                const std::wstring label = a.acct.empty() ? a.name : a.acct;
+                Tx(fo, Fit(fo, label, K((maxW - (tx - x)) * f)), DX(tx), DY(base), TA_LEFT, ink);
+            };
+            if (wide && tall) {                                              // Pulse: exactly
+                Tx(DP(7.5, FW_MEDIUM), L"5-hour", DX(160), DY(15), BOX, 1);
+                Tx(DP(7.5, FW_MEDIUM), L"Weekly", DX(214), DY(15), BOX, 1);
+                for (size_t i = 0; i < n; i++) {
+                    const auto& a = in.ai[i]; const double c = 56 + 71.5 * double(i);
+                    Tx(DP(10.5, FW_MEDIUM), a.name, DX(16), DT(c - 18, 10.5), TA_LEFT);
+                    who(a, 16, c + 2 + 1.27 * 8.5, 8.5, 118, 1);
+                    ring(160, c, 19, 4.5, a.five, 10.5); ring(214, c, 19, 4.5, a.pct, 10.5);
+                    HFONT fc = DP(8, FW_MEDIUM);
+                    Tx(fc, a.five >= 0 ? left(a.fiveAt) : L"", DX(160), DT(c + 25, 8), TA_CENTER);
+                    Tx(fc, left(a.weekAt), DX(214), DT(c + 25, 8), TA_CENTER);
+                    if (i + 1 < n) hairAt(c + 36);
+                }
+            } else if (wide) {                                               // 2x1: a row each, the two rings
+                Tx(DP(6.5, FW_MEDIUM), L"5-hour", DX(184), DY(11), BOX, 1);
+                Tx(DP(6.5, FW_MEDIUM), L"Weekly", DX(226), DY(11), BOX, 1);
+                for (size_t i = 0; i < n; i++) {
+                    const auto& a = in.ai[i]; const double c = 38 + 29 * double(i);
+                    who(a, 14, c + 0.467 * 8.5, 8.5, 150, 0);
+                    ring(184, c, 11, 3, a.five, 7); ring(226, c, 11, 3, a.pct, 7);
+                }
+            } else if (tall) {                                               // 1x2: each account, its two rings, their resets
+                Tx(DP(7, FW_MEDIUM), L"5-hour", DX(36), DY(13), BOX, 1);
+                Tx(DP(7, FW_MEDIUM), L"Weekly", DX(84), DY(13), BOX, 1);
+                for (size_t i = 0; i < n; i++) {
+                    const auto& a = in.ai[i]; const double ry = 24 + 75 * double(i);
+                    who(a, 12, ry + 12, 8, 96, 0);
+                    ring(36, ry + 38, 16, 4, a.five, 9); ring(84, ry + 38, 16, 4, a.pct, 9);
+                    HFONT fc = DP(7, FW_MEDIUM);
+                    Tx(fc, a.five >= 0 ? left(a.fiveAt) : L"", DX(36), DY(ry + 67), TA_CENTER, 1);
+                    Tx(fc, left(a.weekAt), DX(84), DY(ry + 67), TA_CENTER, 1);
+                    if (i + 1 < n) hairAt(ry + 73);
+                }
+            } else {                                                         // 1x1: each account's week
+                Tx(DP(6.5, FW_MEDIUM), L"Weekly", DX(98), DY(11), BOX, 1);
+                for (size_t i = 0; i < n; i++) {
+                    const auto& a = in.ai[i]; const double c = 37 + 29 * double(i);
+                    who(a, 14, c + 0.467 * 8, 8, 66, 0);
+                    ring(98, c, 11, 3, a.pct, 7);
+                }
+            }
+            break; }        case W_MUSIC: {   // a white disc with a note, the song and the artist (Spotify)
+            music = true;
+            const bool playing = !in.song.empty();
+            const std::wstring song = playing ? in.song : L"Not playing", artist = playing ? in.artist : L"Spotify";
+            double r, tx, ty;
+            if (wide && !tall) {
+                r = 36; tx = r; ty = ch / 2;
+                HFONT fS = F(15, FW_BOLD), fA = F(13, FW_NORMAL); const double t0 = 2 * r + 18;
+                Tx(fS, Fit(fS, song, K(cw - t0)), X(t0), Y(ch / 2 - 3), TA_LEFT, playing ? 0 : 1);
+                Tx(fA, Fit(fA, artist, K(cw - t0)), X(t0), Y(ch / 2 + 17), TA_LEFT, 1);
+            } else if (tall) {
+                r = wide ? 78 : 50; tx = cw / 2; ty = wide ? 118 : 98;
+                HFONT fS = F(wide ? 18 : 15, FW_BOLD), fA = F(wide ? 15 : 13, FW_NORMAL);
+                Tx(fS, Fit(fS, song, K(cw)), X(cw / 2), Y(ch - 30), TA_CENTER, playing ? 0 : 1);
+                Tx(fA, Fit(fA, artist, K(cw)), X(cw / 2), Y(ch - 6), TA_CENTER, 1);
+            } else {
+                r = 24; tx = r; ty = r;
+                HFONT fS = F(13, FW_BOLD), fA = F(12, FW_NORMAL);
+                Tx(fS, Fit(fS, song, K(cw)), X(0), Y(ch - 22), TA_LEFT, playing ? 0 : 1);
+                Tx(fA, Fit(fA, artist, K(cw)), X(0), Y(ch - 3), TA_LEFT, 1);
+            }
+            tcx = X(tx); tcy = Y(ty); tcr = K(r);
+            Tx(F(r * 0.78, FW_NORMAL, ICO), L"\xE8D6", tcx, tcy, BOX, 2);
+            break; }
+        case W_BATT: {   // Pulse battery: a ring per device (empty places shown as outlines), the percentage under it
+            const size_t n = std::min<size_t>(in.dev.size(), 4);
+            auto slot = [&](size_t i, double x, double y, double r, double sw, double glyphPt) {
+                tracks.push_back({DX(x), DY(y), K(r * f), float(sw * f * k)});
+                if (i >= n) return;
+                const auto& d = in.dev[i];
+                const uint32_t c = pt.mode ? pt.rgb : d.charging || d.level > 20 ? 0x34C759u : d.level > 10 ? 0xFFCC00u : 0xFF453Au;   // Pulse: green, yellow, red
+                if (d.level > 0) arc(c, DX(x), DY(y), K(r * f), float(sw * f * k), d.level);
+                Tx(DP(glyphPt, FW_NORMAL, ICO), std::wstring(1, d.glyph), DX(x), DY(y), BOX);
+            };
+            auto pct = [&](size_t i, double x, double mid, double size, bool centre) {   // "73" and a small "%"
+                if (i >= n) return;
+                HFONT a = DP(size, FW_BOLD), b = DP(size * 0.66, FW_MEDIUM); const std::wstring v = std::to_wstring(in.dev[i].level);
+                const int w1 = TW(a, v), w2 = TW(b, L"%"), x0 = centre ? DX(x) - (w1 + w2) / 2 : DX(x);
+                Tx(a, v, x0, DM(mid, size), TA_LEFT); Tx(b, L"%", x0 + w1 + std::max(1, K(0.5 * f)), DM(mid, size), TA_LEFT, 1);
+            };
+            for (size_t i = 0; i < 4; i++) {
+                if (wide && !tall) { const double x = 38.25 + 58.5 * double(i); slot(i, x, 56, 20, 4.5, 10.5); pct(i, x, 93, 12, true); }   // Pulse: exactly
+                else if (wide) { const double x = i % 2 ? 183 : 69, y = i < 2 ? 62 : 178; slot(i, x, y, 32, 6, 15); pct(i, x, y + 50, 13, true); }
+                else if (tall) { const double y = 32 + 62 * double(i); slot(i, 34, y, 20, 4.5, 10.5); pct(i, 66, y, 14, false); }
+                else { const double x = i % 2 ? 87 : 33, y = i < 2 ? 27 : 81; slot(i, x, y, 14, 3.5, 8); pct(i, x, y + 23, 8, true); }
+            }
+            break; }        case W_ANALOG: {   // a watch face like iPadOS: hour numerals, minute ticks (minute numbers when it's big), white hands
+            analog = true; { Paint pt = paintOf(pl); aAccent = pt.mode ? pt.rgb : (aFace0() ? 0xFF4F00u : 0xFF9F0Au); aAccent2 = pt.mode ? pt.rgb : 0xFF3B26u; }
+            const double side = std::min(pl.w, pl.h), R = side / 2 - 9;
+            const double fcx = pl.x + (wide && !tall ? side / 2 : pl.w / 2), fcy = pl.y + (tall && !wide ? side / 2 : pl.h / 2);
+            acx = K(fcx); acy = K(fcy); ar = K(R); aMinNums = R * k >= 110;
+            aFace = int(std::min<DWORD>(1, UserSetting(L"AnalogFace", 0)));   // 0 classic (iPadOS), 1 sport
+            if (aFace == 1) {   // small grey 12 3 6 9
+                HFONT fq = F(R * 0.12, FW_MEDIUM);
+                for (int n = 3; n <= 12; n += 3) {
+                    const double ang = (n * 30 - 90) * 3.14159265 / 180;
+                    Tx(fq, std::to_wstring(n), acx + int(cos(ang) * ar * 0.80), acy + int(sin(ang) * ar * 0.80), BOX, 1);
+                }
+            } else {
+                HFONT fH = F(R * (aMinNums ? 0.27 : 0.235), FW_NORMAL);
+                for (int n = 1; n <= 12; n++) {
+                    const double ang = (n * 30 - 90) * 3.14159265 / 180, at = aMinNums ? 0.66 : 0.64;
+                    Tx(fH, std::to_wstring(n), acx + int(cos(ang) * ar * at), acy + int(sin(ang) * ar * at), BOX);
+                }
+            }
+            if (aMinNums && aFace == 0) {
+                HFONT fM = F(R * 0.085, FW_MEDIUM);
+                for (int n = 5; n <= 60; n += 5) {
+                    const double ang = (n * 6 - 90) * 3.14159265 / 180; wchar_t b[4]; swprintf(b, 4, L"%02d", n);
+                    Tx(fM, b, acx + int(cos(ang) * ar * 0.885), acy + int(sin(ang) * ar * 0.885), BOX);
+                }
+            }
+            if (wide != tall) {   // 2x1 and 1x2: the time and date in words beside or under the face
+                wchar_t tm[32], dl[48], wdn[32];
+                GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, (getenv("LW_H24") ? std::wstring(L"HH:mm") : UserShortTime()).c_str(), tm, 32);
+                GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"d MMMM", dl, 48, nullptr);
+                GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd", wdn, 32, nullptr);
+                if (wide) {
+                    const double tx = side + 8 - pad;
+                    Tx(F(13, FW_BOLD), wdn, X(tx + 2), Y(ch / 2 - 24), TA_LEFT, 3, accentOf(pl));
+                    Tx(F(30, FW_MEDIUM), tm, X(tx), Y(ch / 2 + 10), TA_LEFT);
+                    Tx(F(13, FW_MEDIUM), dl, X(tx + 2), Y(ch / 2 + 32), TA_LEFT, 1);
+                } else {
+                    const double ty = side - pad;
+                    Tx(F(13, FW_BOLD), wdn, X(cw / 2), Y(ty + 48), TA_CENTER, 3, accentOf(pl));
+                    Tx(F(30, FW_MEDIUM), tm, X(cw / 2), Y(ty + 86), TA_CENTER);
+                    Tx(F(13, FW_MEDIUM), dl, X(cw / 2), Y(ty + 110), TA_CENTER, 1);
+                }
+            }
+            break; }        case W_GITHUB: {   // Pulse GitHub: you, the year's total, the last weeks day by day; 2x2 adds the 13 weeks' total,
+                           // public repos and the best day
+            const int NW = gh.weeks;
+            static const uint32_t greens[5] = {0, 0x0E4429, 0x006D32, 0x26A641, 0x39D353};   // GitHub's dark-theme greens
+            static const int shade[5] = {0, 90, 140, 200, 255};                               // one colour: by strength
+            auto cells = [&](double x0, double y0, double pitch, double cell, int weeks, bool down) {   // down: weeks run down
+                weeks = std::min(weeks, NW);
+                for (int w = 0; w < weeks; w++) for (int d = 0; d < 7; d++) {
+                    const wchar_t lv = gh.levels[size_t(d) * NW + size_t(NW - weeks + w)]; if (lv < L'0' || lv > L'4') continue;
+                    const double x = down ? x0 + d * pitch : x0 + w * pitch, y = down ? y0 + w * pitch : y0 + d * pitch;
+                    const RectF rc(float(DX(x)), float(DY(y)), float(K(cell * f)), float(K(cell * f)));
+                    const int l = lv - L'0'; const float rad = float(cell * 0.21 * f * k);
+                    if (!l) { ghEmpty.push_back(rc); continue; }
+                    add(pt.mode ? pt.rgb : greens[l], pt.mode ? shade[l] : 255, [=](Graphics& g) {
+                        SolidBrush b(Color(255, 255, 255, 255)); GraphicsPath p; const float dd = std::min(rad * 2, rc.Width);
+                        p.AddArc(rc.X, rc.Y, dd, dd, 180, 90); p.AddArc(rc.X + rc.Width - dd, rc.Y, dd, dd, 270, 90);
+                        p.AddArc(rc.X + rc.Width - dd, rc.Y + rc.Height - dd, dd, dd, 0, 90); p.AddArc(rc.X, rc.Y + rc.Height - dd, dd, dd, 90, 90);
+                        p.CloseFigure(); g.FillPath(&b, &p); });
+                }
+                ghR = float(cell * 0.21 * f * k);
+            };
+            const std::wstring user = UserStr(L"GitHubUser", L"GitHub"), total = thousands(gh.year ? gh.year : gh.sum);
+            HFONT fU = DP(8.5, FW_MEDIUM), fT = DP(7.5, FW_NORMAL);
+            if (wide && tall) {                                              // Pulse: exactly
+                Tx(fU, user, DX(15), DT(11, 8.5), TA_LEFT);
+                Tx(fT, total + L" in the last year", DX(236), DT(12, 7.5), TA_RIGHT, 1);
+                cells(18.05, 44, 16.9, 14, 13, false);
+                hairAt(167);
+                const std::wstring nums[3] = {thousands(gh.sum), gh.repos >= 0 ? std::to_wstring(gh.repos) : L"\x2014", std::to_wstring(gh.best)};
+                const wchar_t* labels[3] = {L"contributions", L"repos", L"best day"};
+                for (int i = 0; i < 3; i++) {
+                    Tx(DP(17, FW_BOLD), nums[i], DX(42 + 84 * i), DT(178, 17), TA_CENTER);
+                    Tx(fT, labels[i], DX(42 + 84 * i), DT(208, 7.5), TA_CENTER, 1);
+                }
+            } else if (tall) {                                               // 1x2: weeks run down, the numbers under them
+                Tx(fU, Fit(fU, user, K(92 * f)), DX(14), DT(11, 8.5), TA_LEFT);
+                Tx(fT, Fit(fT, total + L" in the last year", K(92 * f)), DX(14), DT(25, 7.5), TA_LEFT, 1);
+                cells(14, 46, 13.1, 10.9, 8, true);
+                hairAt(161);
+                const std::wstring nums[3] = {thousands(gh.sum), gh.repos >= 0 ? std::to_wstring(gh.repos) : L"\x2014", std::to_wstring(gh.best)};
+                const wchar_t* labels[3] = {L"13 weeks", L"repos", L"best day"};
+                for (int i = 0; i < 3; i++) {
+                    const double mid = 180 + 26 * i;
+                    Tx(DP(13, FW_BOLD), nums[i], DX(14), DM(mid, 13), TA_LEFT);
+                    Tx(fT, labels[i], DX(106), DM(mid, 7.5), TA_RIGHT, 1);
+                }
+            } else {                                                         // 1x1, 2x1: as many recent weeks as fit
+                Tx(fU, Fit(fU, user, K((wide ? 130 : 92) * f)), DX(14), DT(11, 8.5), TA_LEFT);
+                if (wide) Tx(fT, total + L" in the last year", DX(LW - 14), DT(12, 7.5), TA_RIGHT, 1);
+                const double pitch = 11, cell = 9.2;
+                const int weeks = std::min(NW, int((LW - 28 - cell) / pitch) + 1);
+                cells((LW - (weeks - 1) * pitch - cell) / 2, 32, pitch, cell, weeks, false);
+            }
+            break; }
+        case W_IMAGE: case W_IMAGE2: case W_IMAGE3: case W_IMAGE4:
+            pics.push_back({RectF(float(K(pl.x)), float(K(pl.y)), float(K(pl.w)), float(K(pl.h))), imgPaths[pl.id - W_IMAGE]}); break;
+        case W_QUOTE: {   // a wise quote, a new one each day: as large as fits, the author under it
+            static const wchar_t* Q[][2] = {
+                {L"The happiness of your life depends upon the quality of your thoughts.", L"Marcus Aurelius"},
+                {L"Waste no more time arguing what a good man should be. Be one.", L"Marcus Aurelius"},
+                {L"What stands in the way becomes the way.", L"Marcus Aurelius"},
+                {L"Very little is needed to make a happy life.", L"Marcus Aurelius"},
+                {L"If it is not right, do not do it; if it is not true, do not say it.", L"Marcus Aurelius"},
+                {L"The best revenge is not to be like your enemy.", L"Marcus Aurelius"},
+                {L"Dwell on the beauty of life. Watch the stars, and see yourself running with them.", L"Marcus Aurelius"},
+                {L"We suffer more often in imagination than in reality.", L"Seneca"},
+                {L"While we are postponing, life speeds by.", L"Seneca"},
+                {L"It is not that we have a short time to live, but that we waste a lot of it.", L"Seneca"},
+                {L"Difficulties strengthen the mind, as labour does the body.", L"Seneca"},
+                {L"He who is brave is free.", L"Seneca"},
+                {L"First say to yourself what you would be; and then do what you have to do.", L"Epictetus"},
+                {L"No man is free who is not master of himself.", L"Epictetus"},
+                {L"Make the best use of what is in your power, and take the rest as it happens.", L"Epictetus"},
+                {L"Wealth consists not in having great possessions, but in having few wants.", L"Epictetus"},
+                {L"The journey of a thousand miles begins with one step.", L"Lao Tzu"},
+                {L"Knowing others is intelligence; knowing yourself is true wisdom.", L"Lao Tzu"},
+                {L"Nature does not hurry, yet everything is accomplished.", L"Lao Tzu"},
+                {L"Real knowledge is to know the extent of one's ignorance.", L"Confucius"},
+                {L"To know what you know and what you do not know, that is true knowledge.", L"Confucius"},
+                {L"Everything has beauty, but not everyone sees it.", L"Confucius"},
+                {L"The unexamined life is not worth living.", L"Socrates"},
+                {L"Philosophy begins in wonder.", L"Plato"},
+                {L"Well begun is half done.", L"Aristotle"},
+                {L"Happiness depends upon ourselves.", L"Aristotle"},
+                {L"We are what we repeatedly do. Excellence, then, is not an act, but a habit.", L"Will Durant"},
+                {L"No man ever steps in the same river twice.", L"Heraclitus"},
+                {L"Well done is better than well said.", L"Benjamin Franklin"},
+                {L"An investment in knowledge pays the best interest.", L"Benjamin Franklin"},
+                {L"Lost time is never found again.", L"Benjamin Franklin"},
+                {L"Energy and persistence conquer all things.", L"Benjamin Franklin"},
+                {L"He who has a why to live can bear almost any how.", L"Friedrich Nietzsche"},
+                {L"Life can only be understood backwards; but it must be lived forwards.", L"S\x00F8ren Kierkegaard"},
+                {L"Act as if what you do makes a difference. It does.", L"William James"},
+                {L"Do what you can, with what you have, where you are.", L"Theodore Roosevelt"},
+                {L"Not all those who wander are lost.", L"J. R. R. Tolkien"},
+                {L"Courage is grace under pressure.", L"Ernest Hemingway"},
+                {L"Imagination is more important than knowledge.", L"Albert Einstein"},
+                {L"Life is like riding a bicycle. To keep your balance you must keep moving.", L"Albert Einstein"},
+                {L"The only way to make sense out of change is to plunge into it, move with it, and join the dance.", L"Alan Watts"},
+                {L"Go confidently in the direction of your dreams.", L"Henry David Thoreau"},
+                {L"Patience is bitter, but its fruit is sweet.", L"Jean-Jacques Rousseau"},
+                {L"I think, therefore I am.", L"Ren\x00E9 Descartes"},
+                {L"The best time to plant a tree was twenty years ago. The second best time is now.", L"Chinese proverb"},
+                {L"Fall seven times, stand up eight.", L"Japanese proverb"},
+                {L"Little by little, one goes far.", L"Spanish proverb"},
+            };
+            const int nq = int(sizeof Q / sizeof Q[0]);
+            FILETIME lt; SystemTimeToFileTime(&st, &lt);
+            const ULONGLONG dayNo = ULARGE_INTEGER{{lt.dwLowDateTime, lt.dwHighDateTime}}.QuadPart / 864000000000ULL;
+            const auto& q = Q[(dayNo * 17) % nq];   // a stride: neighbouring days aren't neighbouring quotes
+            const double LH = pl.h / f, boxW = LW - 28, top = 38, boxH = LH - top - 30;
+            Tx(DP(wide || tall ? 30 : 24, FW_BOLD), L"\x201C", DX(12), DT(wide || tall ? -6 : -4, wide || tall ? 30 : 24), TA_LEFT, 3, accent);
+            auto wrap = [&](HFONT fo, const std::wstring& t, int maxw) {
+                std::vector<std::wstring> lines; std::wstring cur;
+                for (size_t p = 0; p < t.size();) {
+                    size_t e = t.find(L' ', p); if (e == std::wstring::npos) e = t.size();
+                    const std::wstring w = t.substr(p, e - p); p = e + 1;
+                    const std::wstring two = cur.empty() ? w : cur + L" " + w;
+                    if (!cur.empty() && TW(fo, two) > maxw) { lines.push_back(cur); cur = w; } else cur = two;
+                }
+                if (!cur.empty()) lines.push_back(cur);
+                return lines;
+            };
+            double size = wide && tall ? 20 : wide || tall ? 14 : 11; std::vector<std::wstring> lines; HFONT fq = nullptr;
+            for (; size >= 6; size -= 0.5) {   // the largest size at which it fits
+                fq = DP(size, FW_MEDIUM); lines = wrap(fq, q[0], K(boxW * f));
+                if (lines.size() * size * 1.75 <= boxH) break;
+            }
+            for (size_t i = 0; i < lines.size(); i++) Tx(fq, lines[i], DX(14), DT(top + i * size * 1.75, size), TA_LEFT);
+            Tx(DP(7.5, FW_NORMAL), L"\x2014 " + std::wstring(q[1]), DX(14), DT(LH - 22, 7.5), TA_LEFT, 1);
+            break; }        }
+    }
+    onCard = false;
     auto roundRect = [](GraphicsPath& p, const RectF& r, float rad) {
         float d = std::min(rad * 2, std::min(r.Width, r.Height));
+        if (d < 1) { p.AddRectangle(r); return; }
         p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
         p.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90); p.AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90); p.CloseFigure();
     };
+    auto cardOf = [&](const Placed& pl) { return RectF(float(K(pl.x)), float(K(pl.y)), float(K(pl.w)), float(K(pl.h))); };
+    const float cardRadius = float(K(17 * f));   // Pulse's corner (Radius 17)
 
     // ---------- passes (back to front) ----------
-    auto cardOf = [&](const Placed& pl) {
-        return RectF(float(K(pl.x - pad)), float(K(pl.y - pad)), float(K(colW + 2 * pad)), float(K(heightOf(pl.id) + 2 * pad)));
-    };
     pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-               for (auto& pl : lay) if (pl.id != W_IMAGE) { GraphicsPath p; Squircle(p, cardOf(pl), float(K(cardR))); g.FillPath(&b, &p); } },
-         0, 0, 0, 165);                                                                                     // card: black
-    if (img) {   // the user's picture (cropped square, made by LiveWall Settings), rounded corners
-        Bitmap src(imgPath.c_str());
+               for (auto& pl : lay) if (!isImage(pl.id)) { GraphicsPath p; Squircle(p, cardOf(pl), cardRadius); g.FillPath(&b, &p); } },
+         GetRValue(bgRef), GetGValue(bgRef), GetBValue(bgRef), 225);                                       // the card: Pulse's black, or the chosen background
+    for (auto& pc : pics) {   // the user's pictures (framed by LiveWall Settings), each filling its card
+        const RectF imgRect = pc.first; Bitmap src(pc.second.c_str());
         if (src.GetLastStatus() == Ok) {
-            const int ix = int(imgRect.X), iy = int(imgRect.Y), iw = int(imgRect.Width);
-            Dib pic(iw, iw);
-            { Graphics g(pic.dc); g.SetInterpolationMode(InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.DrawImage(&src, 0, 0, iw, iw); }
+            const int ix = int(imgRect.X), iy = int(imgRect.Y), iw = int(imgRect.Width), ih = int(imgRect.Height);
+            Dib pic(iw, ih); RECT prc{0, 0, iw, ih}; DrawFill(pic.dc, &src, prc); GdiFlush();   // cover: any shape of picture fills it
             m.Clear();
-            { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255)); GraphicsPath p; Squircle(p, imgRect, float(K(cardR))); g.FillPath(&b, &p); }
+            { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255)); GraphicsPath p; Squircle(p, imgRect, cardRadius); g.FillPath(&b, &p); }
             GdiFlush();
-            for (int y = 0; y < iw; y++) for (int x = 0; x < iw; x++) {
-                int sx = ix + x, sy = iy + y; if (sx < 0 || sy < 0 || sx >= W || sy >= H) continue;
-                int cov = m.px[size_t(sy) * W + sx] >> 8 & 255; if (!cov) continue;
-                uint32_t c = pic.px[size_t(y) * iw + x];
+            for (int y = 0; y < ih; y++) for (int x = 0; x < iw; x++) {
+                const int sx = ix + x, sy = iy + y; if (sx < 0 || sy < 0 || sx >= W || sy >= H) continue;
+                const int cov = m.px[size_t(sy) * W + sx] >> 8 & 255; if (!cov) continue;
+                const uint32_t c = pic.px[size_t(y) * iw + x];
                 Blend(out.px[size_t(sy) * W + sx], c >> 16 & 255, c >> 8 & 255, c & 255, cov);
             }
         }
     }
-    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
-               Pen e(Color(255, 255, 255, 255), float(std::max(1.0, 1.2 * k)));
-               for (auto& pl : lay) { GraphicsPath p; Squircle(p, cardOf(pl), float(K(cardR))); g.DrawPath(&e, &p); } },
-         255, 255, 255, 150);                                                                               // card edge: white
+    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+               Pen e(Color(255, 255, 255, 255), float(std::max(1.0, k)));
+               for (auto& pl : lay) { RectF r = cardOf(pl); r.Inflate(-0.5f, -0.5f); GraphicsPath p; Squircle(p, r, cardRadius); g.DrawPath(&e, &p); } },
+         70, 72, 78, 255);                                                                                  // its edge: Pulse's grey
     if (analog) {
         pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-                   g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 255, 255, 255, 30);                   // clock face, frosted glass
-        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), float(1.3 * k));
-                   g.DrawEllipse(&p, float(acx - ar), float(acy - ar), float(2 * ar), float(2 * ar)); }, 255, 255, 255, 70);   // its rim
-    }
-    if (!rings.empty())
-        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), sw);
-                   for (auto& r : rings) g.DrawEllipse(&p, float(r.cx - rr), float(r.cy - rr), float(2 * rr), float(2 * rr)); }, 255, 255, 255, 60);   // ring tracks
-    auto cells = [&](int lv) { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-                               for (auto& r : ghCells[lv]) { GraphicsPath p; roundRect(p, r, float(2.2 * k)); g.FillPath(&b, &p); } };
-    if (!ghCells[0].empty()) pass([&] { cells(0); }, 255, 255, 255, 34);   // empty days, frosted
-    { m.Clear(); drawTexts(-1); GdiFlush(); Shadow(out, Grab(m), std::max(1, K(2)), std::max(1, K(1)), 90); }   // tight text shadow
-    auto arcs = [&](int want) {   // 0 white, 1 charging (green), 2 low (red)
-        Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
-        Pen p(Color(255, 255, 255, 255), sw); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
-        for (auto& r : rings) {
-            auto& d = in.dev[r.dev]; int kind = d.charging ? 1 : d.level < 20 ? 2 : 0;
-            if (kind != want || d.level <= 0) continue;
-            g.DrawArc(&p, float(r.cx - rr), float(r.cy - rr), float(2 * rr), float(2 * rr), -90.f, float(std::min(100, d.level)) * 3.6f);
-        }
-    };
-    pass([&] {
-        arcs(0);
-        Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-        if (cal) g.FillEllipse(&b, float(gL.todayX - K(10)), float(gL.todayY - K(10)), float(K(20)), float(K(20)));   // today
-        if (music) g.FillEllipse(&b, float(tcx - K(22)), float(tcy - K(22)), float(K(44)), float(K(44)));             // music tile
-        for (auto& t : tris) {                                                                                         // pace triangles
-            float tw = float(K(7)), th = float(K(6));
-            PointF up[3] = {{t.x, t.y + th / 2}, {t.x + tw, t.y + th / 2}, {t.x + tw / 2, t.y - th / 2}};
-            PointF dn[3] = {{t.x, t.y - th / 2}, {t.x + tw, t.y - th / 2}, {t.x + tw / 2, t.y + th / 2}};
-            g.FillPolygon(&b, t.up ? up : dn, 3);
-        }
-        if (analog) {
-            double hA = ((st.wHour % 12) + st.wMinute / 60.0) * 30 - 90, mA = st.wMinute * 6 - 90;   // hands
-            auto hand = [&](double deg, double len, float w) {
-                Pen p(Color(255, 255, 255, 255), w); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
-                double r = deg * 3.14159265 / 180;
-                g.DrawLine(&p, float(acx), float(acy), float(acx + cos(r) * ar * len), float(acy + sin(r) * ar * len));
+                   g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 0, 0, 0, 228);                       // the face: black
+        auto ticks = [&](bool hours) {   // minute ticks round the edge; without minute numbers the hours' are longer
+            Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+            Pen p(Color(255, 255, 255, 255), float(std::max(1.0, ar * (hours ? 0.022 : 0.012))));
+            for (int i = 0; i < 60; i++) {
+                const bool h = i % 5 == 0; if (h != hours || (h && aMinNums)) continue;
+                const double ang = (i * 6 - 90) * 3.14159265 / 180, r0 = h ? 0.875 : 0.93;
+                g.DrawLine(&p, float(acx + cos(ang) * ar * r0), float(acy + sin(ang) * ar * r0), float(acx + cos(ang) * ar * 0.985), float(acy + sin(ang) * ar * 0.985));
+            }
+        };
+        if (aFace == 1) {   // sport: crosshair and an inner circle, minute ticks (red for the minutes gone this hour), an orange ring
+            pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), float(std::max(1.0, ar * 0.008)));
+                       const float e = float(ar * 0.9), c0 = float(ar * 0.2);
+                       g.DrawLine(&p, acx - e, float(acy), acx + e, float(acy)); g.DrawLine(&p, float(acx), acy - e, float(acx), acy + e);
+                       g.DrawEllipse(&p, acx - c0, acy - c0, 2 * c0, 2 * c0); }, 255, 255, 255, 70);
+            auto sticks = [&](bool gone) {
+                Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+                for (int i = 0; i < 60; i++) {
+                    if ((i <= st.wMinute) != gone) continue;
+                    const bool h = i % 5 == 0; const double ang = (i * 6 - 90) * 3.14159265 / 180, r0 = h ? 0.87 : 0.92;
+                    Pen p(Color(255, 255, 255, 255), float(std::max(1.0, ar * (h ? 0.016 : 0.011))));
+                    g.DrawLine(&p, float(acx + cos(ang) * ar * r0), float(acy + sin(ang) * ar * r0), float(acx + cos(ang) * ar * 0.98), float(acy + sin(ang) * ar * 0.98));
+                }
             };
-            hand(hA, 0.50, float(5.5 * k)); hand(mA, 0.80, float(3.5 * k));
-            g.FillEllipse(&b, float(acx - K(4.5)), float(acy - K(4.5)), float(K(9)), float(K(9)));
+            pass([&] { sticks(false); }, 255, 255, 255, 110);
+            pass([&] { sticks(true); }, int(aAccent2 >> 16), int(aAccent2 >> 8 & 255), int(aAccent2 & 255), 255);
+            pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), float(std::max(1.5, ar * 0.045)));
+                       const float rr0 = float(ar * 0.6); g.DrawEllipse(&p, acx - rr0, acy - rr0, 2 * rr0, 2 * rr0); }, int(aAccent >> 16), int(aAccent >> 8 & 255), int(aAccent & 255), 255);
+        } else {
+            pass([&] { ticks(false); }, 255, 255, 255, 120);
+            pass([&] { ticks(true); }, 255, 255, 255, 238);
         }
-    }, 255, 255, 255, 238);
-    pass([&] { arcs(1); }, 48, 209, 88, 255);
-    pass([&] { arcs(2); }, 255, 69, 58, 255);
-    static const BYTE green[5][3] = {{0, 0, 0}, {14, 68, 41}, {0, 109, 50}, {38, 166, 65}, {57, 211, 83}};   // GitHub's dark-theme greens
-    for (int lv = 1; lv <= 4; lv++) if (!ghCells[lv].empty()) pass([&] { cells(lv); }, green[lv][0], green[lv][1], green[lv][2], 255);
-    pass([&] { drawTexts(0); }, 255, 255, 255, 238);
-    pass([&] { drawTexts(1); }, 255, 255, 255, 135);
-    pass([&] { drawTexts(2); }, 0, 0, 0, 255);    for (HFONT f : fonts) DeleteObject(f);
+    }
+    if (!tracks.empty())
+        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+                   for (auto& t : tracks) { Pen p(Color(255, 255, 255, 255), t.sw); g.DrawEllipse(&p, float(t.cx - t.r), float(t.cy - t.r), float(2 * t.r), float(2 * t.r)); } },
+             R8(cardLine), G8(cardLine), B8(cardLine), 26);                                                // ring tracks, empty places
+    auto pills = [&](const std::vector<RectF>& v) { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+                                                    for (auto& r : v) { GraphicsPath p; roundRect(p, r, r.Height / 2); g.FillPath(&b, &p); } };
+    if (!hair.empty()) pass([&] { Graphics g(m.dc); SolidBrush b(Color(255, 255, 255, 255)); for (auto& r : hair) g.FillRectangle(&b, r); }, R8(cardLine), G8(cardLine), B8(cardLine), 20);
+    if (!barTrack.empty()) pass([&] { pills(barTrack); }, R8(cardLine), G8(cardLine), B8(cardLine), 26);
+    if (!ghEmpty.empty()) pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+                                     for (auto& r : ghEmpty) { GraphicsPath p; roundRect(p, r, ghR); g.FillPath(&b, &p); } }, R8(cardLine), G8(cardLine), B8(cardLine), 18);
+    { m.Clear(); drawTexts(-1, 0, lightCard ? 0 : -1); GdiFlush(); Shadow(out, Grab(m), std::max(1, K(2)), std::max(1, K(1)), 90); }   // tight text shadow
+    pass([&] {                                                                                          // ink: bars, the music disc, rain
+        if (!barFill.empty()) pills(barFill);
+        Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+        if (music) g.FillEllipse(&b, float(tcx - tcr), float(tcy - tcr), float(2 * tcr), float(2 * tcr));
+        Pen rp(Color(255, 255, 255, 255), float(std::max(1.0, 1.6 * f * k))); rp.SetStartCap(LineCapRound); rp.SetEndCap(LineCapRound);
+        for (auto& d : drops) g.DrawLine(&rp, d.first, d.second);
+    }, R8(cardInk), G8(cardInk), B8(cardInk), 255);
+    for (auto& kv : paint) {                                                                            // every coloured part, a colour at a time
+        const uint32_t c = kv.first; auto& fns = kv.second;
+        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); for (auto& fn : fns) fn(g); }, int(c >> 16 & 255), int(c >> 8 & 255), int(c & 255), int(c >> 24));
+    }
+    if (lightCard) {   // dark text on light cards; the clock's and greeting's stay light
+        pass([&] { drawTexts(0, 0, 0); }, 237, 238, 240, 255); pass([&] { drawTexts(0, 0, 1); }, R8(cardInk), G8(cardInk), B8(cardInk), 255);
+        pass([&] { drawTexts(1, 0, 0); }, 150, 155, 164, 255); pass([&] { drawTexts(1, 0, 1); }, R8(cardMuted), G8(cardMuted), B8(cardMuted), 255);
+    } else {
+        pass([&] { drawTexts(0); }, 237, 238, 240, 255);   // Pulse ink
+        pass([&] { drawTexts(1); }, 150, 155, 164, 255);   // Pulse muted
+    }
+    std::vector<uint32_t> tints; for (auto& t : texts) if (t.ink == 3 && std::find(tints.begin(), tints.end(), t.rgb) == tints.end()) tints.push_back(t.rgb);
+    for (uint32_t c : tints) pass([&] { drawTexts(3, c); }, int(c >> 16), int(c >> 8 & 255), int(c & 255), 255);   // coloured text
+    pass([&] { drawTexts(2); }, 0, 0, 0, 255);    if (analog) {   // the hands: a thin stem from the centre, then a thick rounded blade; a soft shadow; an orange centre
+        auto hands = [&] {
+            Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+            auto hand = [&](double dg, double len) {
+                const double r = dg * 3.14159265 / 180, c = cos(r), sn = sin(r), s0 = 0.17;
+                Pen stem(Color(255, 255, 255, 255), float(std::max(1.0, ar * 0.035))); stem.SetStartCap(LineCapRound); stem.SetEndCap(LineCapRound);
+                g.DrawLine(&stem, float(acx), float(acy), float(acx + c * ar * s0), float(acy + sn * ar * s0));
+                Pen blade(Color(255, 255, 255, 255), float(ar * 0.078)); blade.SetStartCap(LineCapRound); blade.SetEndCap(LineCapRound);
+                g.DrawLine(&blade, float(acx + c * ar * s0), float(acy + sn * ar * s0), float(acx + c * ar * len), float(acy + sn * ar * len));
+            };
+            hand(((st.wHour % 12) + st.wMinute / 60.0) * 30 - 90, 0.52);
+            hand(st.wMinute * 6 - 90, 0.86);
+        };
+        auto dot = [&](double f) { return [&, f] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+                                                   const float r = float(std::max(1.5, ar * f)); g.FillEllipse(&b, acx - r, acy - r, 2 * r, 2 * r); }; };
+        if (aFace == 1) {   // sport: a thin line, then a hollow sword blade
+            auto swords = [&](bool fill) {
+                Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+                Pen line(Color(255, 255, 255, 255), float(std::max(1.0, ar * 0.016))); line.SetLineJoin(LineJoinRound);
+                SolidBrush b(Color(255, 255, 255, 255));
+                auto sword = [&](double dg, double l0, double l1) {
+                    const double r = dg * 3.14159265 / 180, c = cos(r), sn = sin(r), w = ar * 0.034;
+                    auto P = [&](double along, double side) { return PointF(float(acx + c * ar * along - sn * side), float(acy + sn * ar * along + c * side)); };
+                    PointF pts[6] = {P(l0, 0), P(l0 + 0.04, w), P(l1 - 0.05, w), P(l1, 0), P(l1 - 0.05, -w), P(l0 + 0.04, -w)};
+                    if (fill) { g.FillPolygon(&b, pts, 6); return; }
+                    g.DrawLine(&line, float(acx), float(acy), pts[0].X, pts[0].Y);
+                    g.DrawPolygon(&line, pts, 6);
+                };
+                sword(((st.wHour % 12) + st.wMinute / 60.0) * 30 - 90, 0.36, 0.58);
+                sword(st.wMinute * 6 - 90, 0.56, 0.88);
+            };
+            pass([&] { swords(true); }, 0, 0, 0, 255);      // hollow: black inside
+            pass([&] { swords(false); }, 255, 255, 255, 245);
+            pass(dot(0.05), 255, 255, 255, 255);
+            pass(dot(0.022), 0, 0, 0, 255);
+        } else {
+            { m.Clear(); hands(); GdiFlush(); Shadow(out, Grab(m), std::max(1, int(ar * 0.04)), std::max(1, int(ar * 0.02)), 150); }
+            pass(hands, 255, 255, 255, 250);
+            pass(dot(0.06), 255, 159, 10, 255);   // orange centre
+            pass(dot(0.028), 0, 0, 0, 255);       // its pin
+        }
+    }
+    for (HFONT f : fonts) DeleteObject(f);
 }
 
 static void ShowLayer(Dib& d, BYTE alpha) {   // a premultiplied picture into the overlay window
@@ -2019,10 +2546,16 @@ static void StillLayer(HWND h, RECT m, Gdiplus::Bitmap* still) {
     POINT pt{m.left, m.top}, zero{0, 0}; SIZE sz{d.w, d.h}; BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(h, nullptr, &pt, &sz, d.dc, &zero, 0, &bf, ULW_ALPHA);
 }
+static Dib* gOverlay;   // the clock and widgets as last drawn, kept only while the lock screen is up (the fade starts from it)
 static void RenderOverlay() {
-    Dib out(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
-    DrawOverlay(out);
-    ShowLayer(out, 255);
+    const int w = gL.mon.right - gL.mon.left, h = gL.mon.bottom - gL.mon.top;
+    if (!gL.shown) {   // parked all day: draw, hand it to the window, keep nothing
+        delete gOverlay; gOverlay = nullptr;
+        Dib out(w, h); DrawOverlay(out); ShowLayer(out, 255); return;
+    }
+    if (!gOverlay || gOverlay->w != w || gOverlay->h != h) { delete gOverlay; gOverlay = new Dib(w, h); }
+    DrawOverlay(*gOverlay);
+    ShowLayer(*gOverlay, 255);
 }
 // The lock curtain: our video and clock above LogonUI. Windows won't raise our video window above LogonUI's window
 // (it rewrites the request to "below it"), and that window draws Windows' own lock picture and clock. So LogonUI's
@@ -2037,6 +2570,7 @@ static void CurtainOrder() {
 }
 static void LockShow(bool show) {
     gL.shown = show;
+    if (!show) { delete gOverlay; gOverlay = nullptr; }
     ShowWindow(gL.video, show ? SW_SHOWNOACTIVATE : SW_HIDE);
     ShowWindow(gL.over, show ? SW_SHOWNOACTIVATE : SW_HIDE);
     if (show) {
@@ -2068,9 +2602,10 @@ static bool Snapshot(Dib& out) {
     size_t n = size_t(out.w) * out.h; uint32_t any = 0;
     for (size_t i = 0; i < n; i += 61) any |= out.px[i] & 0xFFFFFF;
     if (!any) return false;                                    // came back black: better no fade than a fade from black
-    Dib clock(out.w, out.h); DrawOverlay(clock);
+    std::unique_ptr<Dib> own; Dib* clock = gOverlay;            // the layer on screen; drawn now only if there is none
+    if (!clock || clock->w != out.w || clock->h != out.h) { own.reset(new Dib(out.w, out.h)); DrawOverlay(*own); clock = own.get(); }
     for (size_t i = 0; i < n; i++) {                            // clock (premultiplied) over the opaque frame
-        uint32_t c = clock.px[i], d = out.px[i], ia = 255 - (c >> 24);
+        uint32_t c = clock->px[i], d = out.px[i], ia = 255 - (c >> 24);
         auto ch = [&](int s) { return ((c >> s & 0xFF) + (d >> s & 0xFF) * ia / 255) << s; };
         out.px[i] = 0xFF000000u | ch(16) | ch(8) | ch(0);
     }
@@ -2803,7 +3338,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         RECT m = PrimaryRect(); Dib out(m.right - m.left, m.bottom - m.top);
         LoadDepth(argc > 4 ? argv[4] : MaskFor(argv[2]), out.w, out.h);
         if (WeatherStale()) WeatherFetch();
-        if (GitHubStale()) GitHubFetch();
+        GitHubFetch();
         wchar_t prof[MAX_PATH]; ExpandEnvironmentStringsW(L"%USERPROFILE%", prof, MAX_PATH); gL.profile = prof;
         gAILocal = AiRowsFromCswap(RunCapture(nullptr, L"\"" + std::wstring(prof) + L"\\.local\\bin\\cswap.exe\" list --json"));
         Gdiplus::Bitmap bg(argv[2]); SceneTint(&bg);
