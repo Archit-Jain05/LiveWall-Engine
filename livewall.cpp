@@ -2241,40 +2241,20 @@ static void DrawOverlay(Dib& out) {
             tcx = X(tx); tcy = Y(ty); tcr = K(r);
             Tx(F(r * 0.78, FW_NORMAL, ICO), L"\xE8D6", tcx, tcy, BOX, 2);
             break; }
-        case W_BATT: {   // Pulse battery: a ring per device (green, yellow at 20 %, red at 10 %), the percentage under it
+        case W_BATT: {   // battery: four places, a ring for each device (green, yellow at 20 %, red at 10 %) with its icon in the
+                         // middle, empty places as outlines; 2x1 a row, 1x2 a column, 1x1 and 2x2 a 2x2 grid, evenly spread
             const size_t n = std::min<size_t>(in.dev.size(), 4);
             const double LH = pl.h / f;
-            auto slot = [&](size_t i, double x, double y, double r, double sw, double glyphPt) {
+            const int cols = wide && !tall ? 4 : tall && !wide ? 1 : 2, rows = 4 / cols;
+            const double inset = 12, cellW = (LW - 2 * inset) / cols, cellH = (LH - 2 * inset) / rows, r = std::min(cellW, cellH) / 2 * 0.8, sw = r * 0.2;
+            for (int i = 0; i < 4; i++) {
+                const double x = inset + cellW * (i % cols + 0.5), y = inset + cellH * (i / cols + 0.5);
                 tracks.push_back({DX(x), DY(y), K(r * f), float(sw * f * k)});
-                if (i >= n) return;   // an empty place: just its outline
-                const auto& d = in.dev[i];
+                if (size_t(i) >= n) continue;   // an empty place: just its outline
+                const auto& d = in.dev[size_t(i)];
                 const uint32_t c = pt.mode ? pt.rgb : d.charging || d.level > 20 ? 0x34C759u : d.level > 10 ? 0xFFCC00u : 0xFF453Au;
                 if (d.level > 0) arc(c, DX(x), DY(y), K(r * f), float(sw * f * k), d.level);
-                Tx(DP(glyphPt, FW_NORMAL, ICO), std::wstring(1, d.glyph), DX(x), DY(y), BOX);
-            };
-            auto pct = [&](size_t i, double x, double base, double size, bool centre) {   // "73" and a small "%", on a baseline
-                if (i >= n) return;
-                HFONT a = DP(size, FW_BOLD), b = DP(size * 0.66, FW_MEDIUM); const std::wstring v = std::to_wstring(in.dev[i].level);
-                const int w1 = TW(a, v), w2 = TW(b, L"%"), x0 = centre ? DX(x) - (w1 + w2) / 2 : DX(x);
-                Tx(a, v, x0, DY(base), TA_LEFT); Tx(b, L"%", x0 + w1 + std::max(1, K(0.5 * f)), DY(base), TA_LEFT, 1);
-            };
-            const double CAP = 0.93;   // a Pulse font's capitals, in its units per point
-            if (tall && !wide) {                                             // 1x2: a list, ring and percentage side by side
-                for (size_t i = 0; i < 4; i++) { const double y = 32 + 62.3 * double(i); slot(i, 34, y, 20, 4.5, 10.5); pct(i, 66, y + CAP * 14 / 2, 14, false); }
-            } else {
-                // Four places, like Pulse, empty ones as outlines: 2x1 in a row, 1x1 and 2x2 (the 1x1, larger) in a 2x2
-                // grid. The grid, each ring with room for its percentage under it, sits in the middle of the card.
-                const double sc = wide && tall ? 2.0 : 1.0;
-                int cols, rows; double r, sw, gp, lab, gl;
-                if (wide && !tall) { cols = 4; rows = 1; r = 20; sw = 4.5; gp = 7; lab = 12; gl = 10.5; }
-                else { cols = rows = 2; r = 15 * sc; sw = 3.8 * sc; gp = 5 * sc; lab = 8.5 * sc; gl = 8.5 * sc; }
-                const double rowH = 2 * r + gp + CAP * lab, rg = 9 * sc, total = rows * rowH + (rows - 1) * rg, top = (LH - total) / 2;
-                const double pitch = cols == 4 ? 58.5 : 2 * r + 18 * sc, x0 = LW / 2 - pitch * (cols - 1) / 2;
-                for (int i = 0; i < cols * rows; i++) {
-                    const double x = x0 + pitch * (i % cols), cy = top + r + (i / cols) * (rowH + rg);
-                    slot(size_t(i), x, cy, r, sw, gl);
-                    pct(size_t(i), x, cy + r + gp + CAP * lab, lab, true);
-                }
+                Tx(DP(r * 0.55, FW_NORMAL, ICO), std::wstring(1, d.glyph), DX(x), DY(y), BOX);
             }
             break; }        case W_ANALOG: {   // a watch face like iPadOS: hour numerals, minute ticks (minute numbers when it's big), white hands
             analog = true; { Paint pt = paintOf(pl); aAccent = pt.mode ? pt.rgb : (aFace0() ? 0xFF4F00u : 0xFF9F0Au); aAccent2 = pt.mode ? pt.rgb : 0xFF3B26u; }
