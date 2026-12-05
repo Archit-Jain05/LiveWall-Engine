@@ -1184,7 +1184,7 @@ static std::wstring UserStr(const wchar_t* name, const wchar_t* def) {
 }
 static void MirrorUserSettings(const std::wstring& sid) {
     if (sid.empty() || !UserHiveLoaded(sid)) return;
-    static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode"};
+    static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes"};
     std::wstring uk = sid + L"\\Software\\LiveWall";
     for (auto n : names) {
         DWORD v = 0, sz = sizeof v;
@@ -1538,7 +1538,22 @@ static void DrawOverlay(Dib& out) {
         }
     }
     const GitHubInfo gh = GitHubData();
-    const std::wstring imgPath = gL.profile.empty() ? L"" : gL.profile + L"\\AppData\\Local\\LiveWall\\widget-image.png";
+    // the image widget: the pictures added in LiveWall Settings (framed squares it renders into slides\), one at a
+    // time, the one for this interval of local time (the hour by default); before any were added, widget-image.png
+    std::wstring imgPath = gL.profile.empty() ? L"" : gL.profile + L"\\AppData\\Local\\LiveWall\\widget-image.png";
+    if (!gL.profile.empty()) {   // pictures added in LiveWall Settings: their framed squares, in order
+        std::wstring dir = gL.profile + L"\\AppData\\Local\\LiveWall\\slides\\";
+        std::vector<std::wstring> slides; WIN32_FIND_DATAW fd;
+        HANDLE fh = FindFirstFileW((dir + L"*.png").c_str(), &fd);
+        if (fh != INVALID_HANDLE_VALUE) { do slides.push_back(dir + fd.cFileName); while (FindNextFileW(fh, &fd)); FindClose(fh); }
+        std::sort(slides.begin(), slides.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+        if (!slides.empty()) {
+            FILETIME lt; SystemTimeToFileTime(&st, &lt);   // st: local time now
+            ULONGLONG minutes = (ULARGE_INTEGER{{lt.dwLowDateTime, lt.dwHighDateTime}}.QuadPart / 600000000ULL);
+            ULONGLONG every = std::max<DWORD>(1, UserSetting(L"ImageSlideMinutes", 60));
+            imgPath = slides[size_t((minutes / every) % slides.size())];
+        }
+    }
     const bool imgOk = !imgPath.empty() && GetFileAttributesW(imgPath.c_str()) != INVALID_FILE_ATTRIBUTES;
     const bool right = WidgetsRight();
     const double colW = 168, colGap = 36, margin = 56, top0 = 90, bottom = 1040, gapY = 26;
