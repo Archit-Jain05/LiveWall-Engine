@@ -1296,6 +1296,7 @@ static void GatherInfo(LockInfo& in) {
     SYSTEM_POWER_STATUS ps;
     if (GetSystemPowerStatus(&ps) && ps.BatteryLifePercent <= 100) in.dev.push_back({0xE7F8, ps.BatteryLifePercent, ps.ACLineStatus == 1});
     std::wstring d = PulseStr(L"Devices");   // name|level|kind|charging;...
+    if (const wchar_t* e = _wgetenv(L"LW_DEVICES")) d = e;   // --render tests
     for (size_t p = 0; p < d.size() && in.dev.size() < 4;) {
         size_t e = d.find(L';', p); if (e == std::wstring::npos) e = d.size();
         std::wstring r = d.substr(p, e - p); p = e + 1;
@@ -1924,7 +1925,7 @@ static void DrawOverlay(Dib& out) {
             if (!name.empty()) g.replace(at, 3, name);
             else { size_t from = at; while (from > 0 && g[from - 1] == L' ') from--; g.erase(from, at + 3 - from); }   // no name: "Good morning."
         }
-        // Large: its letters up to 80% of the clock's height, a sentence to a line, as big as the room allows: from
+        // Large: its letters up to 56% of the clock's height, a sentence to a line, as big as the room allows: from
         // the clock (left-aligned style) or the middle (the others) to the widgets, and down to a band at the bottom.
         double minX = 1e9, maxX = 0, minY = 1e9;
         for (auto& p : lay) { minX = std::min(minX, p.x); maxX = std::max(maxX, p.x + p.w); minY = std::min(minY, p.y); }
@@ -1944,7 +1945,7 @@ static void DrawOverlay(Dib& out) {
         }
         HFONT fg = nullptr; std::vector<std::wstring> lines; int em = 0;
         auto width = [&](HFONT fo, const std::wstring& t) { HGDIOBJ o = SelectObject(m.dc, fo); SIZE z{}; GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); SelectObject(m.dc, o); return int(z.cx); };
-        for (em = std::max(K(24), int(K(LK.cap) * 0.8 / 0.70)); ; em = int(em * 0.95)) {   // SF Pro's capitals are 0.70 em
+        for (em = std::max(K(20), int(K(LK.cap) * 0.56 / 0.70)); ; em = int(em * 0.95)) {   // 56% of the clock; SF Pro's capitals are 0.70 em
             if (fg) DeleteObject(fg);
             fg = MakeFont(gL.faceText, em, FW_NORMAL); lines.clear();
             for (auto& snt : sentences) {   // each sentence on its own line(s), wrapped by words
@@ -1958,7 +1959,7 @@ static void DrawOverlay(Dib& out) {
             }
             bool fits = gTop + int(lines.size() * em * 1.12) <= gBottom && lines.size() <= 2;
             for (auto& l : lines) fits = fits && width(fg, l) <= availW;
-            if (fits || em <= K(24)) break;
+            if (fits || em <= K(20)) break;
         }
         fonts.push_back(fg);
         for (size_t i = 0; i < lines.size(); i++)
@@ -2240,27 +2241,40 @@ static void DrawOverlay(Dib& out) {
             tcx = X(tx); tcy = Y(ty); tcr = K(r);
             Tx(F(r * 0.78, FW_NORMAL, ICO), L"\xE8D6", tcx, tcy, BOX, 2);
             break; }
-        case W_BATT: {   // Pulse battery: a ring per device (empty places shown as outlines), the percentage under it
+        case W_BATT: {   // Pulse battery: a ring per device (green, yellow at 20 %, red at 10 %), the percentage under it
             const size_t n = std::min<size_t>(in.dev.size(), 4);
+            const double LH = pl.h / f;
             auto slot = [&](size_t i, double x, double y, double r, double sw, double glyphPt) {
                 tracks.push_back({DX(x), DY(y), K(r * f), float(sw * f * k)});
-                if (i >= n) return;
+                if (i >= n) return;   // an empty place: just its outline
                 const auto& d = in.dev[i];
-                const uint32_t c = pt.mode ? pt.rgb : d.charging || d.level > 20 ? 0x34C759u : d.level > 10 ? 0xFFCC00u : 0xFF453Au;   // Pulse: green, yellow, red
+                const uint32_t c = pt.mode ? pt.rgb : d.charging || d.level > 20 ? 0x34C759u : d.level > 10 ? 0xFFCC00u : 0xFF453Au;
                 if (d.level > 0) arc(c, DX(x), DY(y), K(r * f), float(sw * f * k), d.level);
                 Tx(DP(glyphPt, FW_NORMAL, ICO), std::wstring(1, d.glyph), DX(x), DY(y), BOX);
             };
-            auto pct = [&](size_t i, double x, double mid, double size, bool centre) {   // "73" and a small "%"
+            auto pct = [&](size_t i, double x, double base, double size, bool centre) {   // "73" and a small "%", on a baseline
                 if (i >= n) return;
                 HFONT a = DP(size, FW_BOLD), b = DP(size * 0.66, FW_MEDIUM); const std::wstring v = std::to_wstring(in.dev[i].level);
                 const int w1 = TW(a, v), w2 = TW(b, L"%"), x0 = centre ? DX(x) - (w1 + w2) / 2 : DX(x);
-                Tx(a, v, x0, DM(mid, size), TA_LEFT); Tx(b, L"%", x0 + w1 + std::max(1, K(0.5 * f)), DM(mid, size), TA_LEFT, 1);
+                Tx(a, v, x0, DY(base), TA_LEFT); Tx(b, L"%", x0 + w1 + std::max(1, K(0.5 * f)), DY(base), TA_LEFT, 1);
             };
-            for (size_t i = 0; i < 4; i++) {
-                if (wide && !tall) { const double x = 38.25 + 58.5 * double(i); slot(i, x, 56, 20, 4.5, 10.5); pct(i, x, 93, 12, true); }   // Pulse: exactly
-                else if (wide) { const double x = i % 2 ? 183 : 69, y = i < 2 ? 62 : 178; slot(i, x, y, 32, 6, 15); pct(i, x, y + 50, 13, true); }
-                else if (tall) { const double y = 32 + 62 * double(i); slot(i, 34, y, 20, 4.5, 10.5); pct(i, 66, y, 14, false); }
-                else { const double x = i % 2 ? 87 : 33, y = i < 2 ? 27 : 81; slot(i, x, y, 14, 3.5, 8); pct(i, x, y + 23, 8, true); }
+            const double CAP = 0.93;   // a Pulse font's capitals, in its units per point
+            if (tall && !wide) {                                             // 1x2: a list, ring and percentage side by side
+                for (size_t i = 0; i < 4; i++) { const double y = 32 + 62.3 * double(i); slot(i, 34, y, 20, 4.5, 10.5); pct(i, 66, y + CAP * 14 / 2, 14, false); }
+            } else {
+                // Four places, like Pulse, empty ones as outlines: 2x1 in a row, 1x1 and 2x2 (the 1x1, larger) in a 2x2
+                // grid. The grid, each ring with room for its percentage under it, sits in the middle of the card.
+                const double sc = wide && tall ? 2.0 : 1.0;
+                int cols, rows; double r, sw, gp, lab, gl;
+                if (wide && !tall) { cols = 4; rows = 1; r = 20; sw = 4.5; gp = 7; lab = 12; gl = 10.5; }
+                else { cols = rows = 2; r = 15 * sc; sw = 3.8 * sc; gp = 5 * sc; lab = 8.5 * sc; gl = 8.5 * sc; }
+                const double rowH = 2 * r + gp + CAP * lab, rg = 9 * sc, total = rows * rowH + (rows - 1) * rg, top = (LH - total) / 2;
+                const double pitch = cols == 4 ? 58.5 : 2 * r + 18 * sc, x0 = LW / 2 - pitch * (cols - 1) / 2;
+                for (int i = 0; i < cols * rows; i++) {
+                    const double x = x0 + pitch * (i % cols), cy = top + r + (i / cols) * (rowH + rg);
+                    slot(size_t(i), x, cy, r, sw, gl);
+                    pct(size_t(i), x, cy + r + gp + CAP * lab, lab, true);
+                }
             }
             break; }        case W_ANALOG: {   // a watch face like iPadOS: hour numerals, minute ticks (minute numbers when it's big), white hands
             analog = true; { Paint pt = paintOf(pl); aAccent = pt.mode ? pt.rgb : (aFace0() ? 0xFF4F00u : 0xFF9F0Au); aAccent2 = pt.mode ? pt.rgb : 0xFF3B26u; }
