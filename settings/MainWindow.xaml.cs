@@ -44,6 +44,8 @@ public partial class MainWindow : Window
         stillWatch.Tick += (_, _) => { if (Settings.LockStill != lastStill) { RequestPreview(); RenderThumbs(); } };
         BuildStyleCards();
         WidgetList.ItemsSource = widgets;
+        PictureList.ItemsSource = pictures;
+        LoadPictures();
         foreach (Widget w in widgets) w.PropertyChanged += (_, _) => SaveWidgets();   // a switch flipped (mouse, keyboard or screen reader)
         LoadAll();
         lastStill = Settings.LockStill;
@@ -51,8 +53,8 @@ public partial class MainWindow : Window
         string[] args = Environment.GetCommandLineArgs();
         int pg = Array.IndexOf(args, "--page");
         if (pg > 0 && pg + 1 < args.Length) ShowPage(args[pg + 1]);
-        int cr = Array.IndexOf(args, "--crop");   // straight to the image editor with a picture
-        if (cr > 0 && cr + 1 < args.Length) Loaded += (_, _) => { ShowPage("Widgets"); OpenCrop(args[cr + 1], fresh: true); };
+        int cr = Array.IndexOf(args, "--crop");   // straight to the framing editor with a picture (tests)
+        if (cr > 0 && cr + 1 < args.Length) Loaded += (_, _) => { ShowPage("Widgets"); new CropWindow(args[cr + 1], new Frame()) { Owner = this }.ShowDialog(); };
         Activated += (_, _) => { LoadAll(); RequestPreview(); };   // the tray may have changed something meanwhile
         Deactivated += (_, _) => TrimMemory();                          // in the background: give the memory back
     }
@@ -91,7 +93,8 @@ public partial class MainWindow : Window
 
         (Settings.Dw("WidgetsRight", 0) != 0 ? SideRight : SideLeft).IsChecked = true;
         if (!GitHubUser.IsKeyboardFocused) GitHubUser.Text = Settings.Str("GitHubUser");
-        LoadImageThumb();
+        int every = Settings.Dw("ImageSlideMinutes", 60);
+        SlideEvery.SelectedItem = SlideEvery.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == every.ToString()) ?? SlideEvery.Items[2];
 
         VersionText.Text = "Version " + Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) +
                            (File.Exists(Settings.ExePath) ? "  ·  wallpaper engine built " + File.GetLastWriteTime(Settings.ExePath).ToString("d MMM yyyy") : "");
@@ -101,15 +104,6 @@ public partial class MainWindow : Window
         string.IsNullOrEmpty(path) ? empty : (IsPicture(path) ? "Picture  ·  " : "Video  ·  ") + Path.GetFileName(path);
     static bool IsPicture(string path) =>
         new[] { ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff" }.Contains(Path.GetExtension(path).ToLowerInvariant());
-
-    void LoadImageThumb()
-    {
-        string f = Settings.WidgetImageFile;
-        bool has = File.Exists(f);
-        WidgetImageThumb.Source = has ? LoadBitmap(f, 160) : null;
-        WidgetImageNote.Text = has ? "Shown in a rounded square on the lock screen." : "No image yet. Choose one, then position it in the square.";
-        AdjustImage.IsEnabled = has && File.Exists(Settings.Str("ImageSource"));
-    }
 
     // ---------------- navigation ----------------
     public void ShowPage(string tag)
@@ -306,22 +300,75 @@ public partial class MainWindow : Window
         RequestPreview();
     }
 
-    void ChooseImage_Click(object sender, RoutedEventArgs e)
+    // ---------------- image widget: the pictures added here, each framed in its square ----------------
+    public class PictureView { public required Slide Slide { get; init; } public string Name => Slide.Name; public BitmapSource? Thumb { get; set; } }
+    SlideStore store = SlideStore.Load();
+    readonly ObservableCollection<PictureView> pictures = new();
+
+    void LoadPictures()
     {
-        var dlg = new Microsoft.Win32.OpenFileDialog { Title = "Image for the lock screen", Filter = "Pictures|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.heic;*.webp|All files|*.*" };
-        if (dlg.ShowDialog() != true) return;
-        OpenCrop(dlg.FileName, fresh: true);
+        pictures.Clear();
+        foreach (Slide s in store.Items) pictures.Add(new PictureView { Slide = s, Thumb = LoadBitmap(store.Square(s), 208) });
+        int n = pictures.Count;
+        PicturesNote.Text = n == 0 ? "Add pictures to show one in a rounded square on the lock screen. Two or more take turns."
+                          : n == 1 ? "1 picture. Click it to choose which part shows in the square."
+                          : $"{n} pictures, taking turns. Click one to choose which part shows in the square.";
+        SlideRow.Visibility = n >= 2 ? Visibility.Visible : Visibility.Collapsed;
     }
-    void AdjustImage_Click(object sender, RoutedEventArgs e) => OpenCrop(Settings.Str("ImageSource"), fresh: false);
-    void OpenCrop(string path, bool fresh)
+
+    void AddPictures_Click(object sender, RoutedEventArgs e)
     {
-        var crop = new CropWindow(path, fresh) { Owner = this };
-        if (crop.ShowDialog() != true) return;
-        if (!widgets.First(w => w.Id == "image").Shown) { widgets.First(w => w.Id == "image").Shown = true; Widget.Save(widgets); }
-        LoadImageThumb();
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Pictures for the lock screen", Multiselect = true,
+            Filter = "Pictures|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.heic;*.webp|All files|*.*",
+        };
+        if (dlg.ShowDialog() != true) return;
+        Mouse.OverrideCursor = Cursors.Wait;
+        try { store.Add(dlg.FileNames); } finally { Mouse.OverrideCursor = null; }
+        ShowImageWidget();
+        LoadPictures();
         RequestPreview();
     }
 
+    void ShowImageWidget()   // adding pictures means wanting to see them
+    {
+        Widget image = widgets.First(w => w.Id == "image");
+        if (!image.Shown) image.Shown = true;   // saves (PropertyChanged)
+    }
+
+    void FramePicture_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is not PictureView v) return;
+        var crop = new CropWindow(store.Original(v.Slide), v.Slide.Frame) { Owner = this };
+        if (crop.ShowDialog() != true) return;
+        store.Reframe(v.Slide, crop.Result);
+        LoadPictures();
+        RequestPreview();
+    }
+
+    void RemovePicture_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is not PictureView v) return;
+        store.Remove(v.Slide);
+        LoadPictures();
+        RequestPreview();
+    }
+
+    void PictureEarlier_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is not PictureView v) return;
+        store.Move(v.Slide, store.Items.IndexOf(v.Slide) - 1);
+        LoadPictures();
+        RequestPreview();
+    }
+
+    void SlideEvery_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (loading || SlideEvery.SelectedItem is not ComboBoxItem item) return;
+        Settings.SetDw("ImageSlideMinutes", int.Parse((string)item.Tag));
+        RequestPreview();
+    }
     // ---------------- about ----------------
     void Restart_Click(object sender, RoutedEventArgs e)
     {

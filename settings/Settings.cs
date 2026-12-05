@@ -125,7 +125,7 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
         new() { Id = "ai",       Name = "AI limits",    Description = "Claude weekly usage and its pace",          Glyph = "" },
         new() { Id = "battery",  Name = "Battery",      Description = "Laptop, phone and Bluetooth devices",      Glyph = "" },
         new() { Id = "weather",  Name = "Weather",      Description = "Now and the next four days",               Glyph = "" },
-        new() { Id = "image",    Name = "Image",        Description = "A picture of your choice",                 Glyph = "" },
+        new() { Id = "image",    Name = "Image",        Description = "Your pictures, one at a time",                 Glyph = "" },
         new() { Id = "music",    Name = "Now playing",  Description = "The Spotify track",                        Glyph = "" },
     };
 

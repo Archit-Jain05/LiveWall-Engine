@@ -329,19 +329,51 @@
 
                     <TextBlock Text="Image" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
-                        <DockPanel>
-                            <Border DockPanel.Dock="Left" Width="72" Height="72" CornerRadius="12" Margin="0,0,16,0" Background="{DynamicResource SubtleFillColorSecondaryBrush}" ClipToBounds="True">
-                                <Image x:Name="WidgetImageThumb" Stretch="UniformToFill" />
-                            </Border>
-                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="AdjustImage" Content="Adjust…" Click="AdjustImage_Click" Margin="0,0,8,0" />
-                                <Button Content="Choose image…" Click="ChooseImage_Click" />
-                            </StackPanel>
-                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Style="{StaticResource RowTitle}" Text="Image widget" />
-                                <TextBlock x:Name="WidgetImageNote" Style="{StaticResource RowNote}" />
-                            </StackPanel>
-                        </DockPanel>
+                        <StackPanel>
+                            <DockPanel>
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xEB9F;" />
+                                <Button DockPanel.Dock="Right" Content="Add pictures…" Click="AddPictures_Click" VerticalAlignment="Center" />
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Pictures" />
+                                    <TextBlock x:Name="PicturesNote" Style="{StaticResource RowNote}" />
+                                </StackPanel>
+                            </DockPanel>
+                            <ItemsControl x:Name="PictureList" Margin="38,14,0,0">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Width="104" Height="104" Margin="0,0,12,12" ToolTip="{Binding Name}">
+                                            <Button Click="FramePicture_Click" Padding="0" BorderThickness="0" Background="Transparent" Cursor="Hand"
+                                                    AutomationProperties.Name="{Binding Name}">
+                                                <Border Width="104" Height="104" CornerRadius="16" ClipToBounds="True" Background="#FF18181C">
+                                                    <Border.Clip>
+                                                        <RectangleGeometry Rect="0,0,104,104" RadiusX="16" RadiusY="16" />
+                                                    </Border.Clip>
+                                                    <Image Source="{Binding Thumb}" Stretch="UniformToFill" />
+                                                </Border>
+                                            </Button>
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,4,4,0">
+                                                <Button Style="{StaticResource IconButton}" Width="24" Height="24" FontSize="10" Content="&#xE76B;" ToolTip="Move earlier" Click="PictureEarlier_Click" Margin="0" />
+                                                <Button Style="{StaticResource IconButton}" Width="24" Height="24" FontSize="10" Content="&#xE711;" ToolTip="Remove" Click="RemovePicture_Click" Margin="4,0,0,0" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <DockPanel x:Name="SlideRow" Margin="38,4,0,0">
+                                <ComboBox x:Name="SlideEvery" DockPanel.Dock="Right" Width="150" SelectionChanged="SlideEvery_SelectionChanged">
+                                    <ComboBoxItem Tag="15" Content="15 minutes" />
+                                    <ComboBoxItem Tag="30" Content="30 minutes" />
+                                    <ComboBoxItem Tag="60" Content="1 hour" />
+                                    <ComboBoxItem Tag="180" Content="3 hours" />
+                                    <ComboBoxItem Tag="360" Content="6 hours" />
+                                    <ComboBoxItem Tag="1440" Content="1 day" />
+                                </ComboBox>
+                                <TextBlock Text="Change picture every" VerticalAlignment="Center" FontSize="14" />
+                            </DockPanel>
+                        </StackPanel>
                     </Border>
                 </StackPanel>
 
