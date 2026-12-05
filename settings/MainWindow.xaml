@@ -42,6 +42,7 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <BooleanToVisibilityConverter x:Key="Vis" />
     </Window.Resources>
 
     <Grid>
@@ -266,7 +267,38 @@
                             </StackPanel>
                         </StackPanel>
                     </Border>
-                    <TextBlock Text="12 or 24-hour time follows your Windows clock setting." Style="{StaticResource RowNote}" Margin="2,10,0,0" />
+                    <TextBlock Text="Time" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE823;" />
+                            <ComboBox x:Name="ClockFormat" DockPanel.Dock="Right" Width="190" VerticalAlignment="Center" SelectionChanged="ClockFormat_SelectionChanged" AutomationProperties.Name="Time format">
+                                <ComboBoxItem Content="Like Windows" />
+                                <ComboBoxItem Content="12-hour" />
+                                <ComboBoxItem Content="24-hour" />
+                            </ComboBox>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="12 or 24-hour" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="For the lock screen clock and the analog widget's time." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <TextBlock Text="Greeting" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <DockPanel>
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE76E;" />
+                                <CheckBox x:Name="Greeting" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Greeting_Changed" Unchecked="Greeting_Changed" AutomationProperties.Name="Greeting" />
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="A greeting under the clock" />
+                                    <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="For the time of day: late night, early morning, morning, afternoon, evening, night. Said a different way each day." />
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel Margin="38,12,0,0">
+                                <TextBox x:Name="GreetingName" DockPanel.Dock="Right" Width="190" LostFocus="GreetingName_LostFocus" KeyDown="GreetingName_KeyDown" />
+                                <TextBlock Text="Your name in it" VerticalAlignment="Center" FontSize="14" />
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <!-- ===================== Widgets ===================== -->
@@ -284,18 +316,63 @@
                         <DockPanel>
                             <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8A0;" />
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                <RadioButton x:Name="SideLeft" GroupName="Side" Content="Left" Checked="Side_Click" Margin="0,0,16,0" />
-                                <RadioButton x:Name="SideRight" GroupName="Side" Content="Right" Checked="Side_Click" />
+                                <RadioButton x:Name="SideLeft" MinWidth="0" GroupName="Side" Content="Left" Checked="Side_Click" Margin="0,0,14,0" />
+                                <RadioButton x:Name="SideRight" MinWidth="0" GroupName="Side" Content="Right" Checked="Side_Click" Margin="0,0,14,0" />
+                                <RadioButton x:Name="SideTop" MinWidth="0" GroupName="Side" Content="Top" Checked="Side_Click" Margin="0,0,14,0" />
+                                <RadioButton x:Name="SideBottom" MinWidth="0" GroupName="Side" Content="Bottom" Checked="Side_Click" />
                             </StackPanel>
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Style="{StaticResource RowTitle}" Text="Side of the screen" />
-                                <TextBlock Style="{StaticResource RowNote}" Text="When the column is full, the rest continue in a second column beside it." />
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Where they go" />
+                                <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="Left or right: columns two widgets wide; a full one continues beside it. Top or bottom: a band two rows tall." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8A9;" />
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <RadioButton x:Name="Rows5" MinWidth="0" GroupName="Rows" Content="5 rows" Checked="Rows_Click" Margin="0,0,14,0" />
+                                <RadioButton x:Name="Rows6" MinWidth="0" GroupName="Rows" Content="6 rows" Checked="Rows_Click" />
+                            </StackPanel>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Widget size" />
+                                <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="How many 1 × 1 widgets fit one above the other. With 6 they're smaller, and everything in them scales." />
                             </StackPanel>
                         </DockPanel>
                     </Border>
 
+                    <TextBlock Text="Look" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Colours" />
+                            <TextBlock Style="{StaticResource RowNote}" Text="The coloured parts: rings, today, the GitHub days, the clock's accents." Margin="0,0,0,8" />
+                            <RadioButton x:Name="WColorful" GroupName="WColor" Content="Colourful: each widget its own (pick one on its row below)" Checked="WColor_Click" Margin="0,2" />
+                            <RadioButton x:Name="WColorMono" GroupName="WColor" Content="Black and white" Checked="WColor_Click" Margin="0,2" />
+                            <StackPanel Orientation="Horizontal" Margin="0,2">
+                                <RadioButton x:Name="WColorOne" GroupName="WColor" Content="One colour for all" Checked="WColor_Click" VerticalAlignment="Center" />
+                                <Button Width="34" Height="26" Margin="14,0,0,0" Padding="3" Click="WColorPick_Click" ToolTip="Pick the colour">
+                                    <Border x:Name="WColorSwatch" CornerRadius="3" Width="24" Height="16" />
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Background" />
+                            <TextBlock Style="{StaticResource RowNote}" Text="Behind every widget. On a light colour their text turns dark." Margin="0,0,0,8" />
+                            <RadioButton x:Name="BgBlack" GroupName="WBg" Content="Black, like the desktop widgets" Checked="Bg_Click" Margin="0,2" />
+                            <RadioButton x:Name="BgAuto" GroupName="WBg" Content="Match the wallpaper (a dark shade of its colour)" Checked="Bg_Click" Margin="0,2" />
+                            <StackPanel Orientation="Horizontal" Margin="0,2">
+                                <RadioButton x:Name="BgCustom" GroupName="WBg" Content="Custom" Checked="Bg_Click" VerticalAlignment="Center" />
+                                <Button Width="34" Height="26" Margin="14,0,0,0" Padding="3" Click="BgPick_Click" ToolTip="Pick the colour">
+                                    <Border x:Name="BgSwatch" CornerRadius="3" Width="24" Height="16" />
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
                     <TextBlock Text="Widgets and their order" Style="{StaticResource SectionTitle}" />
-                    <TextBlock Text="Turn widgets on or off, and drag them (or use the arrows) to set the order from the top." Style="{StaticResource RowNote}" Margin="2,-4,0,10" />
+                    <TextBlock Text="Turn widgets on or off, pick each one's size (columns × rows), and drag them (or use the arrows) to set the order. They fill the grid two to a row, from the top." Style="{StaticResource RowNote}" Margin="2,-4,0,10" TextWrapping="Wrap" />
                     <ItemsControl x:Name="WidgetList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate DataType="{x:Type local:Widget}">
@@ -306,9 +383,27 @@
                                                    Foreground="{DynamicResource TextFillColorTertiaryBrush}" Margin="2,0,12,0" ToolTip="Drag to reorder" />
                                         <TextBlock Style="{StaticResource RowIcon}" Text="{Binding Glyph}" />
                                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button Width="34" Height="26" Margin="0,0,10,0" Padding="3" Click="WidgetColor_Click" VerticalAlignment="Center"
+                                                    Visibility="{Binding ShowSwatch, Converter={StaticResource Vis}}" ToolTip="Its colour (right-click: back to the default colours)"
+                                                    AutomationProperties.Name="Colour">
+                                                <Button.ContextMenu>
+                                                    <ContextMenu>
+                                                        <MenuItem Header="Use the default colours" Click="WidgetColorReset_Click" />
+                                                    </ContextMenu>
+                                                </Button.ContextMenu>
+                                                <Grid Width="24" Height="16">
+                                                    <Border CornerRadius="3" BorderThickness="1" BorderBrush="{DynamicResource TextFillColorTertiaryBrush}" />
+                                                    <Border CornerRadius="3" Background="{Binding ColorBrush}" />
+                                                </Grid>
+                                            </Button>
+                                            <ComboBox Width="128" Margin="0,0,14,0" VerticalAlignment="Center" ItemsSource="{x:Static local:Widget.SizeOptions}"
+                                                      SelectedValuePath="Value" DisplayMemberPath="Label" SelectedValue="{Binding Size}"
+                                                      ToolTip="Size on the lock screen: columns × rows" AutomationProperties.Name="Size" />
                                             <Button Style="{StaticResource IconButton}" Content="&#xE70E;" ToolTip="Move up" Click="MoveUp_Click" />
                                             <Button Style="{StaticResource IconButton}" Content="&#xE70D;" ToolTip="Move down" Click="MoveDown_Click" Margin="4,0,18,0" />
                                             <CheckBox Style="{StaticResource Switch}" IsChecked="{Binding Shown}" AutomationProperties.Name="{Binding Name}" />
+                                            <Button Style="{StaticResource IconButton}" Content="&#xE74D;" ToolTip="Remove this image widget" Click="RemoveWidget_Click" Margin="10,0,0,0"
+                                                    Visibility="{Binding Removable, Converter={StaticResource Vis}}" />
                                         </StackPanel>
                                         <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                             <TextBlock Style="{StaticResource RowTitle}" Text="{Binding Name}" />
@@ -319,6 +414,7 @@
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
+                    <Button x:Name="AddImageWidget" Content="Add an image widget" Click="AddImageWidget_Click" HorizontalAlignment="Left" Margin="0,4,0,0" />
 
                     <TextBlock Text="GitHub" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
@@ -332,12 +428,31 @@
                         </DockPanel>
                     </Border>
 
+                    <TextBlock Text="Analog clock" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE823;" />
+                            <ComboBox x:Name="AnalogFace" DockPanel.Dock="Right" Width="180" VerticalAlignment="Center" SelectionChanged="AnalogFace_SelectionChanged"
+                                      AutomationProperties.Name="Watch face">
+                                <ComboBoxItem Content="Classic" />
+                                <ComboBoxItem Content="Sport" />
+                            </ComboBox>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Watch face" />
+                                <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap"
+                                           Text="Classic: white numerals and hands, minute numbers when it's large. Sport: an orange ring and sword hands; the minutes gone this hour turn red." />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
                     <TextBlock Text="Image" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <DockPanel>
                                 <TextBlock Style="{StaticResource RowIcon}" Text="&#xEB9F;" />
                                 <Button DockPanel.Dock="Right" Content="Add pictures…" Click="AddPictures_Click" VerticalAlignment="Center" />
+                                <ComboBox x:Name="PictureTarget" DockPanel.Dock="Right" Width="120" Margin="0,0,10,0" VerticalAlignment="Center"
+                                          DisplayMemberPath="Name" SelectionChanged="PictureTarget_SelectionChanged" AutomationProperties.Name="Image widget" />
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                     <TextBlock Style="{StaticResource RowTitle}" Text="Pictures" />
                                     <TextBlock x:Name="PicturesNote" Style="{StaticResource RowNote}" />
@@ -360,6 +475,7 @@
                                                 </Border>
                                             </Button>
                                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,4,4,0">
+                                                <Button Style="{StaticResource IconButton}" Width="24" Height="24" FontSize="11" Content="&#xE7A8;" ToolTip="Frame: choose the part that shows" Click="FramePicture_Click" Margin="0,0,4,0" AutomationProperties.Name="Frame" />
                                                 <Button Style="{StaticResource IconButton}" Width="24" Height="24" FontSize="10" Content="&#xE76B;" ToolTip="Move earlier" Click="PictureEarlier_Click" Margin="0" />
                                                 <Button Style="{StaticResource IconButton}" Width="24" Height="24" FontSize="10" Content="&#xE711;" ToolTip="Remove" Click="RemovePicture_Click" Margin="4,0,0,0" />
                                             </StackPanel>
@@ -367,8 +483,14 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
+                            <DockPanel x:Name="GreyRow" Margin="38,0,0,10">
+                                <CheckBox x:Name="PicturesGrey" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="PicturesGrey_Changed" Unchecked="PicturesGrey_Changed"
+                                          AutomationProperties.Name="Black and white" />
+                                <TextBlock Text="Black and white" VerticalAlignment="Center" FontSize="14" />
+                            </DockPanel>
                             <DockPanel x:Name="SlideRow" Margin="38,4,0,0">
-                                <ComboBox x:Name="SlideEvery" DockPanel.Dock="Right" Width="150" SelectionChanged="SlideEvery_SelectionChanged">
+                                <ComboBox x:Name="SlideEvery" DockPanel.Dock="Right" Width="190" SelectionChanged="SlideEvery_SelectionChanged">
+                                    <ComboBoxItem Tag="0" Content="Never: just the first" />
                                     <ComboBoxItem Tag="15" Content="15 minutes" />
                                     <ComboBoxItem Tag="30" Content="30 minutes" />
                                     <ComboBoxItem Tag="60" Content="1 hour" />

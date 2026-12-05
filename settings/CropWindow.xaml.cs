@@ -12,7 +12,7 @@ namespace LiveWallSettings;
 /// </summary>
 public partial class CropWindow : Window
 {
-    const double View = CropRender.View;
+    readonly double vw, vh;             // the frame: the card's shape, its longer side CropRender.View
     BitmapSource? colour, bmp;          // the picture as loaded, and as shown (black and white or not)
     double ox, oy;                      // its top-left corner in the square
     bool dragging; Point dragFrom; double dragOx, dragOy;
@@ -20,9 +20,15 @@ public partial class CropWindow : Window
 
     public Frame Result { get; private set; } = new();
 
-    public CropWindow(string path, Frame frame)
+    public CropWindow(string path, Frame frame, string size, string? heading = null)
     {
         InitializeComponent();
+        if (heading != null) Heading.Text = heading;
+        var (cw, ch) = Widget.CardSize(size);
+        (vw, vh) = CropRender.ViewFor(cw / ch);
+        double r = 22 * vw / cw;   // the card's corner, at this scale
+        FrameBox.Width = vw; FrameBox.Height = vh;
+        FrameBox.Clip = new System.Windows.Media.RectangleGeometry(new Rect(0, 0, vw, vh), r, r);
         colour = CropRender.LoadUpright(path);
         if (colour == null) { Loaded += (_, _) => { MessageBox.Show(this, "That picture couldn't be opened.", "LiveWall"); Close(); }; return; }
         loading = true;
@@ -30,14 +36,14 @@ public partial class CropWindow : Window
         Zoom.Value = Math.Clamp(frame.Zoom, Zoom.Minimum, Zoom.Maximum);
         loading = false;
         ShowColours();
-        Rect r = CropRender.Place(bmp!, Zoom.Value, frame.CX, frame.CY);
-        ox = r.X; oy = r.Y;
+        Rect pr = CropRender.Place(bmp!, Zoom.Value, frame.CX, frame.CY, vw, vh);
+        ox = pr.X; oy = pr.Y;
         Apply();
     }
 
     double PicW() => bmp!.PixelWidth * Scale();
     double PicH() => bmp!.PixelHeight * Scale();
-    double Scale() => Math.Max(View / bmp!.PixelWidth, View / bmp!.PixelHeight) * Zoom.Value;
+    double Scale() => Math.Max(vw / bmp!.PixelWidth, vh / bmp!.PixelHeight) * Zoom.Value;
 
     void ShowColours()
     {
@@ -51,7 +57,7 @@ public partial class CropWindow : Window
     {
         if (bmp == null) return;
         double w = PicW(), h = PicH();
-        ox = Math.Clamp(ox, View - w, 0); oy = Math.Clamp(oy, View - h, 0);   // always covers the square
+        ox = Math.Clamp(ox, Math.Min(vw - w, 0), 0); oy = Math.Clamp(oy, Math.Min(vh - h, 0), 0);   // always covers the frame
         Pic.Width = w; Pic.Height = h;
         Canvas.SetLeft(Pic, ox); Canvas.SetTop(Pic, oy);
     }
@@ -70,7 +76,7 @@ public partial class CropWindow : Window
     {
         if (loading || bmp == null) return;
         double z = e.NewValue; loading = true; Zoom.Value = e.OldValue; loading = false;
-        ZoomTo(z, new Point(View / 2, View / 2));
+        ZoomTo(z, new Point(vw / 2, vh / 2));
     }
     void Frame_MouseWheel(object sender, MouseWheelEventArgs e) => ZoomTo(Zoom.Value * (e.Delta > 0 ? 1.1 : 1 / 1.1), e.GetPosition(FrameBox));
 
@@ -92,14 +98,14 @@ public partial class CropWindow : Window
     {
         if (bmp == null) return;
         loading = true; Zoom.Value = 1; loading = false;
-        Rect r = CropRender.Place(bmp, 1, 0.5, 0.5); ox = r.X; oy = r.Y;
+        Rect r = CropRender.Place(bmp, 1, 0.5, 0.5, vw, vh); ox = r.X; oy = r.Y;
         Apply();
     }
 
     void Save_Click(object sender, RoutedEventArgs e)
     {
         if (bmp == null) return;
-        Result = new Frame(Zoom.Value, (View / 2 - ox) / PicW(), (View / 2 - oy) / PicH(), Grey.IsChecked == true);
+        Result = new Frame(Zoom.Value, (vw / 2 - ox) / PicW(), (vh / 2 - oy) / PicH(), Grey.IsChecked == true);
         DialogResult = true;
     }
 }

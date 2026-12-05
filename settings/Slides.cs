@@ -18,15 +18,19 @@ public record Frame(double Zoom = 1, double CX = 0.5, double CY = 0.5, bool Grey
 /// <summary>The square framing, shared by the editor (what you see) and the saved picture (what the lock shows).</summary>
 public static class CropRender
 {
-    public const double View = 400;   // the editor's square
-    public const int OutSize = 600;   // the saved square
+    public const double View = 400;   // the editor's frame, its longer side
+    public const int OutLong = 600;   // the saved picture, its longer side
 
-    /// <summary>The picture's size and top-left corner in a View x View square, kept covering it.</summary>
-    public static Rect Place(BitmapSource bmp, double zoom, double cx, double cy)
+    /// <summary>The editor's frame for a card of this shape (width / height).</summary>
+    public static (double W, double H) ViewFor(double aspect) => aspect >= 1 ? (View, View / aspect) : (View * aspect, View);
+
+    /// <summary>The picture's size and top-left corner in a vw x vh frame, kept covering it. (The bounds take the
+    /// smaller of the two: when the picture just covers the frame, rounding can leave vw - w a hair above 0.)</summary>
+    public static Rect Place(BitmapSource bmp, double zoom, double cx, double cy, double vw, double vh)
     {
-        double scale = Math.Max(View / bmp.PixelWidth, View / bmp.PixelHeight) * zoom;
+        double scale = Math.Max(vw / bmp.PixelWidth, vh / bmp.PixelHeight) * zoom;
         double w = bmp.PixelWidth * scale, h = bmp.PixelHeight * scale;
-        double ox = Math.Clamp(View / 2 - cx * w, View - w, 0), oy = Math.Clamp(View / 2 - cy * h, View - h, 0);
+        double ox = Math.Clamp(vw / 2 - cx * w, Math.Min(vw - w, 0), 0), oy = Math.Clamp(vh / 2 - cy * h, Math.Min(vh - h, 0), 0);
         return new Rect(ox, oy, w, h);
     }
 
@@ -38,17 +42,19 @@ public static class CropRender
         return g;
     }
 
-    /// <summary>Writes the framed square as a PNG.</summary>
-    public static void Render(BitmapSource bmp, Frame f, string file)
+    /// <summary>Writes the framed picture as a PNG, shaped like the card (width / height).</summary>
+    public static void Render(BitmapSource bmp, Frame f, string file, double aspect)
     {
         BitmapSource src = Colours(bmp, f.Grey);
-        Rect r = Place(src, f.Zoom, f.CX, f.CY);
-        double k = OutSize / View;
+        var (vw, vh) = ViewFor(aspect);
+        Rect r = Place(src, f.Zoom, f.CX, f.CY, vw, vh);
+        int ow = (int)Math.Round(aspect >= 1 ? OutLong : OutLong * aspect), oh = (int)Math.Round(aspect >= 1 ? OutLong / aspect : OutLong);
+        double k = ow / vw;
         var visual = new DrawingVisual();
         RenderOptions.SetBitmapScalingMode(visual, BitmapScalingMode.HighQuality);
         using (DrawingContext dc = visual.RenderOpen())
             dc.DrawImage(src, new Rect(r.X * k, r.Y * k, r.Width * k, r.Height * k));
-        var rtb = new RenderTargetBitmap(OutSize, OutSize, 96, 96, PixelFormats.Pbgra32);
+        var rtb = new RenderTargetBitmap(ow, oh, 96, 96, PixelFormats.Pbgra32);
         rtb.Render(visual);
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var enc = new PngBitmapEncoder();
@@ -94,6 +100,7 @@ public class Slide
     public double CX { get; set; } = 0.5;
     public double CY { get; set; } = 0.5;
     public bool Grey { get; set; }
+    public double Aspect { get; set; } = 1;   // the shape its saved picture was made in
     [JsonIgnore] public Frame Frame { get => new(Zoom, CX, CY, Grey); set { Zoom = value.Zoom; CX = value.CX; CY = value.CY; Grey = value.Grey; } }
 }
 
@@ -104,18 +111,24 @@ public class Slide
 /// </summary>
 public class SlideStore
 {
-    public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiveWall", "slides");
-    static string Originals => Path.Combine(Dir, "originals");
-    static string Json => Path.Combine(Dir, "slides.json");
+    // One collection per image widget: slides\ for the first, slides2\ .. slides4\ for the others
+    public static string DirFor(string suffix) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiveWall", "slides" + suffix);
+    public string Dir { get; private init; } = DirFor("");
+    string Originals => Path.Combine(Dir, "originals");
+    string Json => Path.Combine(Dir, "slides.json");
 
     public List<Slide> Items { get; private set; } = new();
+    public double Aspect { get; private set; } = 1;   // the image widget's shape: width / height
 
-    public static SlideStore Load()
+    /// <summary>Removes the whole collection (an image widget taken away).</summary>
+    public void DeleteAll() { try { Directory.Delete(Dir, true); } catch { } Items.Clear(); }
+
+    public static SlideStore Load(string suffix = "")
     {
-        var s = new SlideStore();
-        try { if (File.Exists(Json)) s.Items = JsonSerializer.Deserialize<List<Slide>>(File.ReadAllText(Json)) ?? new(); } catch { }
+        var s = new SlideStore { Dir = DirFor(suffix) };
+        try { if (File.Exists(s.Json)) s.Items = JsonSerializer.Deserialize<List<Slide>>(File.ReadAllText(s.Json)) ?? new(); } catch { }
         s.Items.RemoveAll(x => !File.Exists(s.Original(x)));
-        s.Migrate();
+        if (suffix.Length == 0) s.Migrate();
         return s;
     }
 
@@ -136,7 +149,7 @@ public class SlideStore
             enc.Frames.Add(BitmapFrame.Create(bmp));
             using (FileStream fs = File.Create(Original(s))) enc.Save(fs);
             Items.Add(s);
-            CropRender.Render(bmp, s.Frame, Square(s));
+            s.Aspect = Aspect; CropRender.Render(bmp, s.Frame, Square(s), Aspect);
             n++;
         }
         Save();
@@ -146,8 +159,29 @@ public class SlideStore
     public void Reframe(Slide s, Frame f)
     {
         s.Frame = f;
+        Redo(s);
+        Save();
+    }
+
+    void Redo(Slide s)   // its picture again, in the widget's current shape
+    {
         BitmapSource? bmp = CropRender.LoadUpright(Original(s));
-        if (bmp != null) CropRender.Render(bmp, f, Square(s));
+        if (bmp != null) { s.Aspect = Aspect; CropRender.Render(bmp, s.Frame, Square(s), Aspect); }
+    }
+
+    /// <summary>The image widget changed shape: every picture is made again in it (each keeps its framing).</summary>
+    public void SetAspect(double aspect)
+    {
+        Aspect = aspect;
+        bool any = false;
+        foreach (Slide s in Items) if (Math.Abs(s.Aspect - aspect) > 1e-6) { Redo(s); any = true; }
+        if (any) Save();
+    }
+
+    /// <summary>Black and white for every picture.</summary>
+    public void SetGrey(bool grey)
+    {
+        foreach (Slide s in Items) if (s.Grey != grey) { s.Grey = grey; Redo(s); }
         Save();
     }
 
@@ -180,6 +214,9 @@ public class SlideStore
             if (!want.TryGetValue(id, out string? target)) { TryDelete(png); continue; }
             if (!string.Equals(png, target, StringComparison.OrdinalIgnoreCase)) File.Move(png, target, true);
         }
+        if (Directory.Exists(Originals))   // copies nothing refers to (an add that failed half-way)
+            foreach (string jpg in Directory.GetFiles(Originals, "*.jpg"))
+                if (!want.ContainsKey(Path.GetFileNameWithoutExtension(jpg))) TryDelete(jpg);
     }
 
     /// <summary>The single picture from before the collection existed becomes its first entry.</summary>

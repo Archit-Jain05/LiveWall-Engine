@@ -46,8 +46,9 @@ public partial class MainWindow : Window
         BuildStyleCards();
         WidgetList.ItemsSource = widgets;
         PictureList.ItemsSource = pictures;
-        LoadPictures();
-        foreach (Widget w in widgets) w.PropertyChanged += (_, _) => SaveWidgets();   // a switch flipped (mouse, keyboard or screen reader)
+        PictureTarget.ItemsSource = imageWidgets;
+        foreach (Widget w in widgets) Hook(w);
+        RefreshImageTargets();
         LoadAll();
         lastStill = Settings.LockStill;
         Loaded += (_, _) => { RenderPreview(); RenderThumbs(); stillWatch.Start(); };
@@ -55,7 +56,7 @@ public partial class MainWindow : Window
         int pg = Array.IndexOf(args, "--page");
         if (pg > 0 && pg + 1 < args.Length) ShowPage(args[pg + 1]);
         int cr = Array.IndexOf(args, "--crop");   // straight to the framing editor with a picture (tests)
-        if (cr > 0 && cr + 1 < args.Length) Loaded += (_, _) => { ShowPage("Widgets"); new CropWindow(args[cr + 1], new Frame()) { Owner = this }.ShowDialog(); };
+        if (cr > 0 && cr + 1 < args.Length) Loaded += (_, _) => { ShowPage("Widgets"); new CropWindow(args[cr + 1], new Frame(), ImageSize) { Owner = this }.ShowDialog(); };
         Activated += (_, _) => { LoadAll(); RequestPreview(); };   // the tray may have changed something meanwhile
         Settings.PendingChanged += () => SaveBar.Visibility = Settings.HasChanges ? Visibility.Visible : Visibility.Collapsed;
         InputBindings.Add(new KeyBinding(new SaveCommand(this), Key.S, ModifierKeys.Control));
@@ -101,9 +102,23 @@ public partial class MainWindow : Window
         (color == -1 ? ColorAuto : color == 0xFFFFFF ? ColorWhite : color == 0 ? ColorBlack : ColorCustom).IsChecked = true;
         SwatchFill.Background = new SolidColorBrush(FromRef(Settings.Dw("ClockColorCustom", color is -1 or 0 or 0xFFFFFF ? 0x3C8CFF : color)));
 
-        (Settings.Dw("WidgetsRight", 0) != 0 ? SideRight : SideLeft).IsChecked = true;
+        int side = Settings.Dw("WidgetsSide", Settings.Dw("WidgetsRight", 0) != 0 ? 1 : 0);
+        new[] { SideLeft, SideRight, SideTop, SideBottom }[Math.Clamp(side, 0, 3)].IsChecked = true;
+        (Settings.Dw("WidgetRows", 5) == 6 ? Rows6 : Rows5).IsChecked = true;
+        int cmode = Math.Clamp(Settings.Dw("WidgetColorMode", 0), 0, 2);
+        new[] { WColorful, WColorMono, WColorOne }[cmode].IsChecked = true;
+        WColorSwatch.Background = new SolidColorBrush(FromRef(Settings.Dw("WidgetColor", 0xFF840A)));
+        int bg = Math.Clamp(Settings.Dw("WidgetBg", 0), 0, 2);
+        new[] { BgBlack, BgAuto, BgCustom }[bg].IsChecked = true;
+        BgSwatch.Background = new SolidColorBrush(FromRef(Settings.Dw("WidgetBgColor", 0x202020)));
+        foreach (Widget w in widgets) w.ShowSwatch = cmode == 0 && w.HasColour;
+        AddImageWidget.IsEnabled = Widget.NewImage(widgets) != null;
+        ClockFormat.SelectedIndex = Math.Clamp(Settings.Dw("ClockFormat", 0), 0, 2);
+        Greeting.IsChecked = Settings.Dw("Greeting", 1) != 0;
+        if (!GreetingName.IsKeyboardFocused) GreetingName.Text = Settings.Str("GreetingName");
         if (!GitHubUser.IsKeyboardFocused) GitHubUser.Text = Settings.Str("GitHubUser");
-        int every = Settings.Dw("ImageSlideMinutes", 60);
+        AnalogFace.SelectedIndex = Math.Clamp(Settings.Dw("AnalogFace", 0), 0, 1);
+        int every = Settings.Dw("ImageSlideMinutes" + ImageSuffix, 60);
         SlideEvery.SelectedItem = SlideEvery.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == every.ToString()) ?? SlideEvery.Items[2];
 
         VersionText.Text = "Version " + Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) +
@@ -249,11 +264,115 @@ public partial class MainWindow : Window
     void Side_Click(object sender, RoutedEventArgs e)
     {
         if (loading) return;
-        Settings.SetDw("WidgetsRight", SideRight.IsChecked == true ? 1 : 0);
+        Settings.SetDw("WidgetsSide", Array.IndexOf(new[] { SideLeft, SideRight, SideTop, SideBottom }, sender));
+        RequestPreview();
+    }
+    void Rows_Click(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        Settings.SetDw("WidgetRows", sender == Rows6 ? 6 : 5);
         RequestPreview();
     }
 
-    void SaveWidgets() { Widget.Save(widgets); RequestPreview(); }
+    // colours: colourful (each widget its own), black and white, one colour; the widgets' background
+    void WColor_Click(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        int mode = Array.IndexOf(new[] { WColorful, WColorMono, WColorOne }, sender);
+        Settings.SetDw("WidgetColorMode", mode);
+        foreach (Widget w in widgets) w.ShowSwatch = mode == 0 && w.HasColour;
+        RequestPreview();
+    }
+    void WColorPick_Click(object sender, RoutedEventArgs e)
+    {
+        if (PickColour(Settings.Dw("WidgetColor", 0xFF840A)) is not int c) return;
+        Settings.SetDw("WidgetColor", c); Settings.SetDw("WidgetColorMode", 2);
+        LoadAll(); RequestPreview();
+    }
+    void Bg_Click(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        Settings.SetDw("WidgetBg", Array.IndexOf(new[] { BgBlack, BgAuto, BgCustom }, sender));
+        RequestPreview();
+    }
+    void BgPick_Click(object sender, RoutedEventArgs e)
+    {
+        if (PickColour(Settings.Dw("WidgetBgColor", 0x202020)) is not int c) return;
+        Settings.SetDw("WidgetBgColor", c); Settings.SetDw("WidgetBg", 2);
+        LoadAll(); RequestPreview();
+    }
+    void WidgetColor_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is not Widget w) return;
+        int start = w.Color.Length == 6 ? Convert.ToInt32(w.Color[4..] + w.Color[2..4] + w.Color[..2], 16) : 0xFF840A;
+        if (PickColour(start) is not int c) return;
+        w.Color = $"{c & 255:X2}{c >> 8 & 255:X2}{c >> 16 & 255:X2}";   // COLORREF -> RRGGBB; saves (PropertyChanged)
+    }
+    void WidgetColorReset_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is Widget w) w.Color = "";
+    }
+    /// <summary>The Windows colour picker; a COLORREF (0x00BBGGRR), or null when cancelled.</summary>
+    int? PickColour(int start)
+    {
+        using var dlg = new System.Windows.Forms.ColorDialog { FullOpen = true, AnyColor = true };
+        Color c0 = FromRef(start);
+        dlg.Color = System.Drawing.Color.FromArgb(c0.R, c0.G, c0.B);
+        if (dlg.ShowDialog() != System.Windows.Forms.DialogResult.OK) return null;
+        return dlg.Color.R | dlg.Color.G << 8 | dlg.Color.B << 16;
+    }
+
+    // widgets come and go: extra image widgets
+    void Hook(Widget w) => w.PropertyChanged += (_, e) => { if (e.PropertyName is "Shown" or "Size" or "Color") SaveWidgets(); };
+    void AddImageWidget_Click(object sender, RoutedEventArgs e)
+    {
+        if (Widget.NewImage(widgets) is not Widget w) return;
+        w.ShowSwatch = false; Hook(w); widgets.Add(w);
+        RefreshImageTargets(); PictureTarget.SelectedItem = w;
+        SaveWidgets(); LoadAll();
+    }
+    void RemoveWidget_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is not Widget w || !w.Removable) return;
+        if (MessageBox.Show(this, $"Remove {w.Name} and its pictures?", "LiveWall", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+        SlideStore.Load(w.ImageSuffix).DeleteAll();
+        Settings.Delete("ImageSlideMinutes" + w.ImageSuffix);
+        widgets.Remove(w);
+        RefreshImageTargets();
+        SaveWidgets(); LoadAll();
+    }
+
+    // the clock page: 12/24-hour, the greeting
+    void ClockFormat_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (loading || ClockFormat.SelectedIndex < 0) return;
+        Settings.SetDw("ClockFormat", ClockFormat.SelectedIndex);
+        RequestPreview(); RenderThumbs();
+    }
+    void Greeting_Changed(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        Settings.SetDw("Greeting", Greeting.IsChecked == true ? 1 : 0);
+        RequestPreview(); RenderThumbs();
+    }
+    void GreetingName_KeyDown(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) SaveGreetingName(); }
+    void GreetingName_LostFocus(object sender, RoutedEventArgs e) => SaveGreetingName();
+    void SaveGreetingName()
+    {
+        string n = GreetingName.Text.Trim();
+        if (n == Settings.Str("GreetingName")) return;
+        if (n.Length == 0) Settings.Delete("GreetingName"); else Settings.SetStr("GreetingName", n);
+        RequestPreview(); RenderThumbs();
+    }
+
+    void SaveWidgets() { Widget.Save(widgets); SyncPictureShape(); RequestPreview(); }
+
+    void AnalogFace_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (loading || AnalogFace.SelectedIndex < 0) return;
+        Settings.SetDw("AnalogFace", AnalogFace.SelectedIndex);
+        RequestPreview();
+    }
 
     void MoveUp_Click(object sender, RoutedEventArgs e) => Move(((FrameworkElement)sender).DataContext as Widget, -1);
     void MoveDown_Click(object sender, RoutedEventArgs e) => Move(((FrameworkElement)sender).DataContext as Widget, +1);
@@ -295,7 +414,7 @@ public partial class MainWindow : Window
     static bool IsControl(DependencyObject? d)
     {
         for (; d != null; d = d is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d))
-            if (d is ButtonBase or TextBox) return true;
+            if (d is ButtonBase or TextBox or ComboBox) return true;
         return false;
     }
 
@@ -313,6 +432,27 @@ public partial class MainWindow : Window
     // ---------------- image widget: the pictures added here, each framed in its square ----------------
     public class PictureView { public required Slide Slide { get; init; } public string Name => Slide.Name; public BitmapSource? Thumb { get; set; } }
     SlideStore store = SlideStore.Load();
+    readonly ObservableCollection<Widget> imageWidgets = new();
+    Widget ImageTarget => PictureTarget.SelectedItem as Widget ?? widgets.First(w => w.Id == "image");
+    string ImageSuffix => ImageTarget.ImageSuffix;
+    void RefreshImageTargets()
+    {
+        Widget? keep = PictureTarget.SelectedItem as Widget;
+        imageWidgets.Clear();
+        foreach (Widget w in widgets.Where(w => w.IsImage)) imageWidgets.Add(w);
+        PictureTarget.SelectedItem = keep != null && imageWidgets.Contains(keep) ? keep : imageWidgets.FirstOrDefault();
+        PictureTarget.Visibility = imageWidgets.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+    }
+    void PictureTarget_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (PictureTarget.SelectedItem is not Widget w) return;
+        store = SlideStore.Load(w.ImageSuffix);
+        SyncPictureShape(); LoadPictures();
+        bool was = loading; loading = true;
+        int every = Settings.Dw("ImageSlideMinutes" + w.ImageSuffix, 60);
+        SlideEvery.SelectedItem = SlideEvery.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == every.ToString()) ?? SlideEvery.Items[3];
+        loading = was;
+    }
     readonly ObservableCollection<PictureView> pictures = new();
 
     void LoadPictures()
@@ -324,6 +464,34 @@ public partial class MainWindow : Window
                           : n == 1 ? "1 picture. Click it to choose which part shows in the square."
                           : $"{n} pictures, taking turns. Click one to choose which part shows in the square.";
         SlideRow.Visibility = n >= 2 ? Visibility.Visible : Visibility.Collapsed;
+        GreyRow.Visibility = n >= 1 ? Visibility.Visible : Visibility.Collapsed;
+        bool was = loading; loading = true;
+        PicturesGrey.IsChecked = n > 0 && store.Items.All(s => s.Grey);
+        loading = was;
+    }
+
+    // The pictures take the image widget's shape: 1x1 and 2x2 square, 2x1 wide, 1x2 tall.
+    string ImageSize => ImageTarget.Size;
+    void SyncPictureShape()   // every image widget's pictures take its shape
+    {
+        foreach (Widget iw in widgets.Where(x => x.IsImage))
+        {
+            SlideStore st = iw == ImageTarget ? store : SlideStore.Load(iw.ImageSuffix);
+            var (w, h) = Widget.CardSize(iw.Size);
+            if (Math.Abs(st.Aspect - w / h) < 1e-6 && st.Items.All(s => Math.Abs(s.Aspect - w / h) < 1e-6)) continue;
+            Mouse.OverrideCursor = Cursors.Wait;
+            try { st.SetAspect(w / h); } finally { Mouse.OverrideCursor = null; }
+            if (st == store && IsLoaded) LoadPictures();
+        }
+    }
+
+    void PicturesGrey_Changed(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        Mouse.OverrideCursor = Cursors.Wait;
+        try { store.SetGrey(PicturesGrey.IsChecked == true); } finally { Mouse.OverrideCursor = null; }
+        LoadPictures();
+        RequestPreview();
     }
 
     void AddPictures_Click(object sender, RoutedEventArgs e)
@@ -334,23 +502,31 @@ public partial class MainWindow : Window
             Filter = "Pictures|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.heic;*.webp|All files|*.*",
         };
         if (dlg.ShowDialog() != true) return;
+        int added;
         Mouse.OverrideCursor = Cursors.Wait;
-        try { store.Add(dlg.FileNames); } finally { Mouse.OverrideCursor = null; }
+        try { added = store.Add(dlg.FileNames); } finally { Mouse.OverrideCursor = null; }
         ShowImageWidget();
         LoadPictures();
+        // frame each new picture now: the part that shows in the widget, the rest cropped off (Cancel keeps it centred)
+        var fresh = store.Items.Skip(store.Items.Count - added).ToList();
+        for (int i = 0; i < fresh.Count; i++)
+        {
+            var crop = new CropWindow(store.Original(fresh[i]), fresh[i].Frame, ImageSize,
+                                      fresh.Count > 1 ? $"Frame picture {i + 1} of {fresh.Count}" : null) { Owner = this };
+            if (crop.ShowDialog() == true) { store.Reframe(fresh[i], crop.Result); LoadPictures(); }
+        }
         RequestPreview();
     }
 
     void ShowImageWidget()   // adding pictures means wanting to see them
     {
-        Widget image = widgets.First(w => w.Id == "image");
-        if (!image.Shown) image.Shown = true;   // saves (PropertyChanged)
+        if (!ImageTarget.Shown) ImageTarget.Shown = true;   // saves (PropertyChanged)
     }
 
     void FramePicture_Click(object sender, RoutedEventArgs e)
     {
         if (((FrameworkElement)sender).DataContext is not PictureView v) return;
-        var crop = new CropWindow(store.Original(v.Slide), v.Slide.Frame) { Owner = this };
+        var crop = new CropWindow(store.Original(v.Slide), v.Slide.Frame, ImageSize) { Owner = this };
         if (crop.ShowDialog() != true) return;
         store.Reframe(v.Slide, crop.Result);
         LoadPictures();
@@ -376,7 +552,7 @@ public partial class MainWindow : Window
     void SlideEvery_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (loading || SlideEvery.SelectedItem is not ComboBoxItem item) return;
-        Settings.SetDw("ImageSlideMinutes", int.Parse((string)item.Tag));
+        Settings.SetDw("ImageSlideMinutes" + ImageSuffix, int.Parse((string)item.Tag));
         RequestPreview();
     }
     // ---------------- save / discard ----------------
@@ -386,7 +562,8 @@ public partial class MainWindow : Window
     {
         Settings.Discard();
         foreach (Widget w in widgets.ToList()) widgets.Remove(w);
-        foreach (Widget w in Widget.Load()) { w.PropertyChanged += (_, _) => SaveWidgets(); widgets.Add(w); }
+        foreach (Widget w in Widget.Load()) { Hook(w); widgets.Add(w); }
+        RefreshImageTargets(); SyncPictureShape(); LoadPictures();
         LoadAll(); RequestPreview(); RenderThumbs();
     }
     sealed class SaveCommand(MainWindow w) : ICommand

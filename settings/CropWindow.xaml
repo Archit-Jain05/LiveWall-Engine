@@ -4,16 +4,13 @@
         Title="Frame picture" Width="520" Height="740" ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
     <StackPanel Margin="28,22,28,22">
-        <TextBlock Text="Frame the picture" FontSize="22" FontWeight="SemiBold" />
+        <TextBlock x:Name="Heading" Text="Frame the picture" FontSize="22" FontWeight="SemiBold" />
         <TextBlock Style="{StaticResource RowNote}" Margin="0,6,0,16"
-                   Text="Drag to move it, scroll or use the slider to zoom. The lock screen shows exactly this square." />
+                   Text="Drag to put the part you want in the frame, scroll or use the slider to zoom in. Anything outside the frame is cropped off; the lock screen shows exactly this." />
 
-        <!-- the square as the lock screen shows it (rounded corners) -->
+        <!-- the frame as the lock screen shows it: the image widget's shape, rounded corners (set in code) -->
         <Border x:Name="FrameBox" Width="400" Height="400" Background="#FF18181C" Cursor="SizeAll" HorizontalAlignment="Center"
                 MouseLeftButtonDown="Frame_MouseDown" MouseMove="Frame_MouseMove" MouseLeftButtonUp="Frame_MouseUp" MouseWheel="Frame_MouseWheel">
-            <Border.Clip>
-                <RectangleGeometry Rect="0,0,400,400" RadiusX="30" RadiusY="30" />
-            </Border.Clip>
             <Canvas ClipToBounds="True">
                 <Image x:Name="Pic" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality" />
             </Canvas>

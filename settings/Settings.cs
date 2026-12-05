@@ -146,6 +146,41 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
         get => shown;
         set { if (shown == value) return; shown = value; PropertyChanged?.Invoke(this, new(nameof(Shown))); }
     }
+
+    // Its size in the lock screen's grid: columns x rows ("2x1" is wide, "1x2" tall)
+    string size = "1x1";
+    public string Size
+    {
+        get => size;
+        set { if (size == value || !IsSize(value)) return; size = value; PropertyChanged?.Invoke(this, new(nameof(Size))); }
+    }
+    // Its own colour (colourful mode): "RRGGBB", or "" for Pulse's colours
+    string color = "";
+    public string Color
+    {
+        get => color;
+        set { value ??= ""; if (color == value) return; color = value; PropertyChanged?.Invoke(this, new(nameof(Color))); PropertyChanged?.Invoke(this, new(nameof(ColorBrush))); }
+    }
+    public System.Windows.Media.Brush? ColorBrush => color.Length == 6
+        ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(Convert.ToByte(color[..2], 16), Convert.ToByte(color[2..4], 16), Convert.ToByte(color[4..], 16))) : null;
+    /// <summary>Widgets with coloured parts (a colour can be picked for them).</summary>
+    public bool HasColour => Id is "calendar" or "ai" or "battery" or "github" or "analog" or "quote";
+    public bool IsImage => Id.StartsWith("image");
+    public bool Removable => Id is "image2" or "image3" or "image4";
+    bool showSwatch;
+    public bool ShowSwatch { get => showSwatch; set { if (showSwatch == value) return; showSwatch = value; PropertyChanged?.Invoke(this, new(nameof(ShowSwatch))); } }
+    /// <summary>The folder name and setting suffix of an image widget: "" for the first, "2".. for the others.</summary>
+    public string ImageSuffix => Id.Length > 5 ? Id[5..] : "";
+
+    public record SizeOption(string Value, string Label);
+    public static SizeOption[] SizeOptions { get; } = { new("1x1", "1 × 1"), new("2x1", "2 × 1  wide"), new("1x2", "1 × 2  tall"), new("2x2", "2 × 2") };
+    static bool IsSize(string s) => SizeOptions.Any(o => o.Value == s);
+    /// <summary>A card's size on the lock screen (layout units): cells of 170 with 16 between, as livewall.exe lays them out.</summary>
+    public static (double W, double H) CardSize(string s)
+    {
+        int c = IsSize(s) ? s[0] - '0' : 1, r = IsSize(s) ? s[2] - '0' : 1;
+        return (c * 170 + (c - 1) * 16, r * 170 + (r - 1) * 16);
+    }
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
     static readonly Widget[] All =
@@ -157,10 +192,14 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
         new() { Id = "battery",  Name = "Battery",      Description = "Laptop, phone and Bluetooth devices",      Glyph = "" },
         new() { Id = "weather",  Name = "Weather",      Description = "Now and the next four days",               Glyph = "" },
         new() { Id = "image",    Name = "Image",        Description = "Your pictures, one at a time",                 Glyph = "" },
+        new() { Id = "quote",    Name = "Quote",        Description = "A wise quote, a new one each day",          Glyph = "\uE8BD" },
+        new() { Id = "image2",   Name = "Image 2",      Description = "More pictures, its own choice",             Glyph = "\uEB9F" },
+        new() { Id = "image3",   Name = "Image 3",      Description = "More pictures, its own choice",             Glyph = "\uEB9F" },
+        new() { Id = "image4",   Name = "Image 4",      Description = "More pictures, its own choice",             Glyph = "\uEB9F" },
         new() { Id = "music",    Name = "Now playing",  Description = "The Spotify track",                        Glyph = "" },
     };
 
-    /// <summary>WidgetOrder ("github:1,calendar:0,..."); before it existed, the tray's on/off bits (Widgets).</summary>
+    /// <summary>WidgetOrder ("github:1:2x1,calendar:0:1x1,..."); before it existed, the tray's on/off bits (Widgets).</summary>
     public static List<Widget> Load()
     {
         var list = new List<Widget>();
@@ -172,7 +211,8 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
                 string[] p = item.Split(':');
                 Widget? w = All.FirstOrDefault(x => x.Id == p[0]);
                 if (w == null || list.Any(x => x.Id == w.Id)) continue;
-                list.Add(new Widget { Id = w.Id, Name = w.Name, Description = w.Description, Glyph = w.Glyph, shown = p.Length < 2 || p[1] != "0" });
+                list.Add(new Widget { Id = w.Id, Name = w.Name, Description = w.Description, Glyph = w.Glyph, shown = p.Length < 2 || p[1] != "0",
+                                      size = p.Length > 2 && IsSize(p[2]) ? p[2] : "1x1", color = p.Length > 3 && p[3].Length == 6 ? p[3] : "" });
             }
         }
         else
@@ -185,12 +225,19 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
                 list.Add(new Widget { Id = w.Id, Name = w.Name, Description = w.Description, Glyph = w.Glyph, shown = (mask >> Array.IndexOf(bits, id) & 1) != 0 });
             }
         }
-        foreach (Widget w in All)   // new widgets go to the end, off
-            if (!list.Any(x => x.Id == w.Id))
+        foreach (Widget w in All)   // new widgets go to the end, off (extra image widgets only when added)
+            if (!list.Any(x => x.Id == w.Id) && !w.Removable)
                 list.Add(new Widget { Id = w.Id, Name = w.Name, Description = w.Description, Glyph = w.Glyph, shown = false });
         return list;
     }
 
     public static void Save(IEnumerable<Widget> list) =>
-        Settings.SetStr("WidgetOrder", string.Join(",", list.Select(w => w.Id + ":" + (w.Shown ? "1" : "0"))));
+        Settings.SetStr("WidgetOrder", string.Join(",", list.Select(w => w.Id + ":" + (w.Shown ? "1" : "0") + ":" + w.Size + (w.Color.Length == 6 ? ":" + w.Color : ""))));
+
+    /// <summary>An extra image widget (image2..image4), or null when all four exist.</summary>
+    public static Widget? NewImage(IEnumerable<Widget> list)
+    {
+        Widget? w = All.FirstOrDefault(x => x.Removable && !list.Any(y => y.Id == x.Id));
+        return w == null ? null : new Widget { Id = w.Id, Name = w.Name, Description = w.Description, Glyph = w.Glyph, shown = true };
+    }
 }
