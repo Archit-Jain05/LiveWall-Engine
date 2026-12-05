@@ -3341,8 +3341,13 @@ static int Install(bool remove) {
     CreateDirectoryW(pf, nullptr);
     if (_wcsicmp(ExePath().c_str(), dst.c_str()) && !CopyFileW(ExePath().c_str(), dst.c_str(), FALSE)) { CloseServiceHandle(scm); return 3; }
     std::wstring bin = L"\"" + dst + L"\" --service";
-    if (s) ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-    else s = CreateServiceW(scm, SVC_NAME, L"LiveWall lock screen", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+    // An entry whose registry key was removed behind Windows' back (an antivirus undoing the install) can't be changed
+    // or started: remove it and create it afresh.
+    if (s && !ChangeServiceConfigW(s, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+        Log(L"install: the service entry is stale (error %lu): recreating it", GetLastError());
+        DeleteService(s); CloseServiceHandle(s); s = nullptr; Sleep(1000);
+    }
+    if (!s) s = CreateServiceW(scm, SVC_NAME, L"LiveWall lock screen", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
                             SERVICE_ERROR_NORMAL, bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!s) { CloseServiceHandle(scm); return 2; }
     SERVICE_DESCRIPTIONW desc{(LPWSTR)L"Shows the LiveWall video, clock and calendar on the lock and sign-in screens."};
