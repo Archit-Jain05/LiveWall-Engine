@@ -2007,8 +2007,10 @@ static SERVICE_STATUS_HANDLE gSvc;
 static SERVICE_STATUS gSt{SERVICE_WIN32_OWN_PROCESS};
 static HANDLE gStop;
 static SRWLOCK gProcLock = SRWLOCK_INIT;
-// One overlay per session. Launches run on their own threads and can overlap (a lock right after a video change):
-// each takes a ticket when its event arrives, and only the newest one's process may stay.
+// One overlay per session. Launches run on their own threads and can take 20 s (a new video's still and depth mask),
+// so they finish out of order. Every session event (lock, unlock, sign-in/out, video change) takes the next ticket;
+// a launch that finishes after a later event is out of date and its process is closed (it must not replace the lock
+// screen that is up, or park a waiting one while the session is locked).
 struct Overlay { HANDLE h; LONG gen; };
 static std::map<DWORD, Overlay> gProcs;
 static volatile LONG gGen;
@@ -2199,18 +2201,19 @@ static bool SignalLock(DWORD sess) {
 
 // p = session << 1 | standby. Standby: the user is signed in and unlocked; start the overlay hidden and
 // paused so the next lock is instant (Aura keeps its lock window alive the same way).
+// p = ticket << 32 | session << 1 | standby (LaunchArg). The previous overlay stays until this one replaces it: a lock
+// during a slow launch then still wakes the parked one.
 static DWORD WINAPI LaunchOverlay(LPVOID p) {
-    DWORD sess = DWORD((UINT_PTR)p >> 1);
+    LONG gen = LONG((UINT_PTR)p >> 32);
+    DWORD sess = DWORD(((UINT_PTR)p >> 1) & 0x7FFFFFFF);
     bool standby = (UINT_PTR)p & 1;
-    LONG gen = InterlockedIncrement(&gGen);
     Log(L"svc: %ls overlay for session %lu", standby ? L"standby" : L"immediate", sess);
-    KillOverlay(sess);
     HANDLE ut = nullptr;
     bool user = WTSQueryUserToken(sess, &ut);
     if (user) { PrepareFromUser(ut); if (standby) UpdateAiRows(ut, sess); CloseHandle(ut); }
     std::wstring video = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Video");
     if (!RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1) || video.empty() || GetFileAttributesW(video.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        Log(L"svc: live lock screen off or no video cached: leaving Windows' own"); SeeThrough(false); SkipLockApp(sess, false); return 0;
+        Log(L"svc: live lock screen off or no video cached: leaving Windows' own"); if (gen == gGen) KillOverlay(sess); SeeThrough(false); SkipLockApp(sess, false); return 0;
     }
     if (standby) { SeeThrough(true); SkipLockApp(sess, true); }   // ready for the next lock
     else if (user) StartKillLockApp(sess);      // locked with no standby overlay: cold start
@@ -2230,8 +2233,8 @@ static DWORD WINAPI LaunchOverlay(LPVOID p) {
     if (CreateProcessAsUserW(tok, nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         AcquireSRWLockExclusive(&gProcLock);
-        auto it = gProcs.find(sess); bool stale = it != gProcs.end() && it->second.gen > gen;
-        if (stale) TerminateProcess(pi.hProcess, 0);   // a newer launch for this session already finished
+        auto it = gProcs.find(sess); bool stale = gen != gGen;
+        if (stale) TerminateProcess(pi.hProcess, 0);   // something happened since this launch began: out of date
         else {
             if (it != gProcs.end()) { TerminateProcess(it->second.h, 0); CloseHandle(it->second.h); }   // an older one that raced us
             gProcs[sess] = {pi.hProcess, gen};
@@ -2239,12 +2242,16 @@ static DWORD WINAPI LaunchOverlay(LPVOID p) {
         ReleaseSRWLockExclusive(&gProcLock);
         if (stale) CloseHandle(pi.hProcess);
         Log(L"svc: overlay pid %lu on %ls, session %lu (%ls)%ls", pi.dwProcessId, desk.c_str(), sess, standby ? L"standby" : user ? L"locked" : L"sign-in screen",
-            stale ? L": superseded, closed" : L"");
+            stale ? L": out of date, closed" : L"");
     } else Log(L"svc: CreateProcessAsUser failed %lu", GetLastError());
     CloseHandle(tok);
     return 0;
 }
-static void Launch(DWORD sess, bool standby) { CloseHandle(CreateThread(nullptr, 0, LaunchOverlay, (LPVOID)(UINT_PTR)(sess << 1 | standby), 0, nullptr)); }
+static LPVOID LaunchArg(DWORD sess, bool standby) {   // takes the ticket for this event
+    LONG g = InterlockedIncrement(&gGen);
+    return (LPVOID)((UINT_PTR)(ULONG)g << 32 | UINT_PTR(sess) << 1 | UINT_PTR(standby));
+}
+static void Launch(DWORD sess, bool standby) { CloseHandle(CreateThread(nullptr, 0, LaunchOverlay, LaunchArg(sess, standby), 0, nullptr)); }
 
 static DWORD WINAPI SvcHandler(DWORD ctrl, DWORD type, LPVOID data, LPVOID) {
     if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
@@ -2255,7 +2262,8 @@ static DWORD WINAPI SvcHandler(DWORD ctrl, DWORD type, LPVOID data, LPVOID) {
         HANDLE ut = nullptr;
         switch (type) {
         case WTS_SESSION_LOCK:   // with AllowLockScreen=0 LockApp still starts once in the background; killing it made Windows
-            if (!SignalLock(sess)) Launch(sess, false);   // switch desktops for ~0.5 s (black), so a parked overlay leaves it alone
+            if (SignalLock(sess)) InterlockedIncrement(&gGen);   // the parked one is the lock screen now: launches in flight are out of date
+            else Launch(sess, false);   // switch desktops for ~0.5 s (black), so a parked overlay leaves it alone
             CloseHandle(CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {   // fresh Claude limits for the widgets
                 DWORD s = DWORD((UINT_PTR)p); HANDLE t = nullptr;
                 if (WTSQueryUserToken(s, &t)) { UpdateAiRows(t, s); CloseHandle(t); }
@@ -2265,7 +2273,7 @@ static DWORD WINAPI SvcHandler(DWORD ctrl, DWORD type, LPVOID data, LPVOID) {
             if (WTSQueryUserToken(sess, &ut)) CloseHandle(ut); else Launch(sess, false);
             break;
         case WTS_SESSION_UNLOCK: case WTS_SESSION_LOGON: KillOverlay(sess); Launch(sess, true); break;   // fresh standby for the next lock
-        case WTS_SESSION_LOGOFF: KillOverlay(sess); SeeThrough(false); break;   // next screen may be the boot one
+        case WTS_SESSION_LOGOFF: InterlockedIncrement(&gGen); KillOverlay(sess); SeeThrough(false); break;   // next screen may be the boot one
         }
     }
     return NO_ERROR;
@@ -2306,7 +2314,7 @@ static DWORD WINAPI BootWatch(LPVOID) {
             HANDLE ut = nullptr;
             bool user = WTSQueryUserToken(sess, &ut);
             if (user) CloseHandle(ut);
-            LaunchOverlay((LPVOID)(UINT_PTR)(sess << 1 | user));   // signed in (service restart): standby for the next lock
+            LaunchOverlay(LaunchArg(sess, user));   // signed in (service restart): standby for the next lock
             return 0;
         }
         Sleep(200);
