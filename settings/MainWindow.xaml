@@ -103,10 +103,24 @@
 
                     <Border Style="{StaticResource Card}">
                         <DockPanel>
-                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE714;" />
-                            <Button DockPanel.Dock="Right" Content="Choose video…" Click="ChooseDesktopVideo_Click" VerticalAlignment="Center" />
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE7F4;" />
+                            <CheckBox x:Name="DesktopEnabled" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Toggle_Click" Unchecked="Toggle_Click" Tag="DesktopEnabled" AutomationProperties.Name="Live wallpaper" />
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Style="{StaticResource RowTitle}" Text="Wallpaper video" />
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Live wallpaper" />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Off: Windows shows your own wallpaper from Settings at once, and LiveWall frees its memory." />
+                                <Button Content="Windows wallpaper settings" Click="WindowsWallpaper_Click" HorizontalAlignment="Left" Margin="0,8,0,0" Padding="10,4" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <StackPanel x:Name="DesktopOptions">
+                    <TextBlock Text="Wallpaper" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE714;" />
+                            <Button DockPanel.Dock="Right" Content="Choose video or picture…" Click="ChooseDesktopVideo_Click" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Wallpaper" />
                                 <TextBlock x:Name="DesktopVideoName" Style="{StaticResource RowNote}" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </DockPanel>
@@ -144,6 +158,8 @@
                         </DockPanel>
                     </Border>
 
+                    </StackPanel>
+
                     <TextBlock Text="Startup" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
                         <DockPanel>
@@ -171,23 +187,24 @@
                         <TextBlock Text="Opens the real lock screen with your settings; press any key to close it." Style="{StaticResource RowNote}" VerticalAlignment="Center" Margin="12,0,0,0" />
                     </StackPanel>
 
-                    <TextBlock Text="Video" Style="{StaticResource SectionTitle}" />
+                    <TextBlock Text="Wallpaper" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
                         <DockPanel>
                             <TextBlock Style="{StaticResource RowIcon}" Text="&#xE72E;" />
                             <CheckBox x:Name="LockEnabled" DockPanel.Dock="Right" Style="{StaticResource Switch}" Checked="Toggle_Click" Unchecked="Toggle_Click" Tag="LockEnabled" />
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                 <TextBlock Style="{StaticResource RowTitle}" Text="Live lock screen" />
-                                <TextBlock Style="{StaticResource RowNote}" Text="Play a video on the lock screen and the sign-in screen, with the clock and widgets." />
+                                <TextBlock Style="{StaticResource RowNote}" Text="Your video or picture with the clock and widgets. Off: Windows&#x2019; own lock screen from Settings, at once." />
+                                <Button Content="Windows lock screen settings" Click="WindowsLockScreen_Click" HorizontalAlignment="Left" Margin="0,8,0,0" Padding="10,4" />
                             </StackPanel>
                         </DockPanel>
                     </Border>
                     <Border Style="{StaticResource Card}">
                         <DockPanel>
                             <TextBlock Style="{StaticResource RowIcon}" Text="&#xE714;" />
-                            <Button DockPanel.Dock="Right" Content="Choose video…" Click="ChooseLockVideo_Click" VerticalAlignment="Center" />
+                            <Button DockPanel.Dock="Right" Content="Choose video or picture…" Click="ChooseLockVideo_Click" VerticalAlignment="Center" />
                             <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock Style="{StaticResource RowTitle}" Text="Lock screen video" />
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Lock screen wallpaper" />
                                 <TextBlock x:Name="LockVideoName" Style="{StaticResource RowNote}" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </DockPanel>

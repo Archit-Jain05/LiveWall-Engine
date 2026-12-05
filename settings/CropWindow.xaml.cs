@@ -19,7 +19,7 @@ public partial class CropWindow : Window
     const double View = 400;      // the square on screen
     const int OutSize = 600;      // the saved picture
     string source;
-    BitmapSource? bmp;
+    BitmapSource? colour, bmp;    // the picture as loaded, and as shown/saved (black and white or not)
     double baseScale = 1, ox, oy; // picture size at zoom 1 (covers the square), its top-left in the square
     bool dragging; Point dragFrom; double dragOx, dragOy;
     bool loading;
@@ -33,10 +33,11 @@ public partial class CropWindow : Window
 
     void Open(string path, bool restore)
     {
-        bmp = LoadUpright(path);
-        if (bmp == null) { MessageBox.Show(this, "That file couldn't be opened as a picture.", "LiveWall"); return; }
+        colour = LoadUpright(path);
+        if (colour == null) { MessageBox.Show(this, "That file couldn't be opened as a picture.", "LiveWall"); return; }
         source = path;
-        Pic.Source = bmp;
+        loading = true; Grey.IsChecked = restore && Settings.Dw("ImageGrey", 0) != 0; loading = false;
+        ShowColours();
         baseScale = Math.Max(View / bmp.PixelWidth, View / bmp.PixelHeight);
         double zoom = 1, cx = 0.5, cy = 0.5;
         if (restore)
@@ -54,6 +55,16 @@ public partial class CropWindow : Window
 
     double PicW() => bmp!.PixelWidth * baseScale * Zoom.Value;
     double PicH() => bmp!.PixelHeight * baseScale * Zoom.Value;
+
+    // black and white: the same picture, so its size and place in the square stay as they are
+    void ShowColours()
+    {
+        if (colour == null) return;
+        if (Grey.IsChecked == true) { var g = new FormatConvertedBitmap(colour, PixelFormats.Gray8, null, 0); g.Freeze(); bmp = g; }
+        else bmp = colour;
+        Pic.Source = bmp;
+    }
+    void Grey_Changed(object sender, RoutedEventArgs e) { if (!loading) ShowColours(); }
 
     void Apply()
     {
@@ -121,6 +132,7 @@ public partial class CropWindow : Window
 
         double cx = (View / 2 - ox) / PicW(), cy = (View / 2 - oy) / PicH();
         Settings.SetStr("ImageSource", source);
+        Settings.SetDw("ImageGrey", Grey.IsChecked == true ? 1 : 0);
         Settings.SetStr("ImageZoom", Zoom.Value.ToString(CultureInfo.InvariantCulture));
         Settings.SetStr("ImageCX", cx.ToString(CultureInfo.InvariantCulture));
         Settings.SetStr("ImageCY", cy.ToString(CultureInfo.InvariantCulture));

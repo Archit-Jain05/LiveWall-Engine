@@ -51,6 +51,8 @@ public partial class MainWindow : Window
         string[] args = Environment.GetCommandLineArgs();
         int pg = Array.IndexOf(args, "--page");
         if (pg > 0 && pg + 1 < args.Length) ShowPage(args[pg + 1]);
+        int cr = Array.IndexOf(args, "--crop");   // straight to the image editor with a picture
+        if (cr > 0 && cr + 1 < args.Length) Loaded += (_, _) => { ShowPage("Widgets"); OpenCrop(args[cr + 1], fresh: true); };
         Activated += (_, _) => { LoadAll(); RequestPreview(); };   // the tray may have changed something meanwhile
         Deactivated += (_, _) => TrimMemory();                          // in the background: give the memory back
     }
@@ -63,7 +65,10 @@ public partial class MainWindow : Window
     }
     void Fill()
     {
-        DesktopVideoName.Text = FileLabel(Settings.Str("Video"), "No video chosen");
+        DesktopEnabled.IsChecked = Settings.Dw("DesktopEnabled", 1) != 0;
+        DesktopOptions.IsEnabled = DesktopEnabled.IsChecked == true;
+        DesktopOptions.Opacity = DesktopOptions.IsEnabled ? 1 : 0.5;
+        DesktopVideoName.Text = FileLabel(Settings.Str("Video"), "Nothing chosen yet");
         LockVideoName.Text = FileLabel(Settings.Str("LockVideo", Settings.Str("Video")), "Same as the desktop");
         PauseOnBattery.IsChecked = Settings.Dw("PauseOnBattery", 0) != 0;
         KeepPlaying.IsChecked = Settings.Dw("KeepPlaying", 0) != 0;
@@ -92,7 +97,10 @@ public partial class MainWindow : Window
                            (File.Exists(Settings.ExePath) ? "  ·  wallpaper engine built " + File.GetLastWriteTime(Settings.ExePath).ToString("d MMM yyyy") : "");
     }
 
-    static string FileLabel(string path, string empty) => string.IsNullOrEmpty(path) ? empty : Path.GetFileName(path);
+    static string FileLabel(string path, string empty) =>
+        string.IsNullOrEmpty(path) ? empty : (IsPicture(path) ? "Picture  ·  " : "Video  ·  ") + Path.GetFileName(path);
+    static bool IsPicture(string path) =>
+        new[] { ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff" }.Contains(Path.GetExtension(path).ToLowerInvariant());
 
     void LoadImageThumb()
     {
@@ -125,6 +133,7 @@ public partial class MainWindow : Window
         if (loading) return;
         var box = (CheckBox)sender;
         Settings.SetDw((string)box.Tag, box.IsChecked == true ? 1 : 0);
+        if (box == DesktopEnabled) { DesktopOptions.IsEnabled = box.IsChecked == true; DesktopOptions.Opacity = DesktopOptions.IsEnabled ? 1 : 0.5; }
         RequestPreview();
     }
 
@@ -133,13 +142,18 @@ public partial class MainWindow : Window
     // ---------------- videos ----------------
     static string? PickVideo(string title)
     {
-        var dlg = new Microsoft.Win32.OpenFileDialog { Title = title, Filter = "Videos|*.mp4;*.mov;*.mkv;*.wmv;*.avi;*.webm|All files|*.*" };
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = title,
+            Filter = "Videos and pictures|*.mp4;*.mov;*.mkv;*.wmv;*.avi;*.webm;*.m4v;*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff" +
+                     "|Videos|*.mp4;*.mov;*.mkv;*.wmv;*.avi;*.webm;*.m4v|Pictures|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff",
+        };
         return dlg.ShowDialog() == true ? dlg.FileName : null;
     }
 
     void ChooseDesktopVideo_Click(object sender, RoutedEventArgs e)
     {
-        string? v = PickVideo("Desktop wallpaper video");
+        string? v = PickVideo("Desktop wallpaper");
         if (v == null) return;
         Settings.SetStr("Video", v);   // the wallpaper switches at once
         LoadAll();
@@ -147,11 +161,15 @@ public partial class MainWindow : Window
 
     void ChooseLockVideo_Click(object sender, RoutedEventArgs e)
     {
-        string? v = PickVideo("Lock screen video");
+        string? v = PickVideo("Lock screen wallpaper");
         if (v == null) return;
         Settings.SetStr("LockVideo", v);   // the service copies it and makes its still; the preview follows (stillWatch)
-        LockVideoName.Text = Path.GetFileName(v) + "  ·  preparing…";
+        LockVideoName.Text = FileLabel(v, "") + "  ·  preparing…";
     }
+
+    static void OpenSettingsPage(string uri) => Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true });
+    void WindowsWallpaper_Click(object sender, RoutedEventArgs e) => OpenSettingsPage("ms-settings:personalization-background");
+    void WindowsLockScreen_Click(object sender, RoutedEventArgs e) => OpenSettingsPage("ms-settings:lockscreen");
 
     // ---------------- lock screen ----------------
     void PreviewLock_Click(object sender, RoutedEventArgs e)
