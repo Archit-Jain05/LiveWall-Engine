@@ -1688,7 +1688,10 @@ static void DrawOverlay(Dib& out) {
             const double gx = band ? bx : right ? W / k - margin - groupW - p.g * (groupW + G) : margin + p.g * (groupW + G);
             p.x = gx + p.x * (U + G); p.y = (band ? by : top0) + p.y * (U + G);
         }
-        if (band && side == 2 && !lay.empty()) shiftY = bandH + G;
+        // a band at the top moves the clock down under it, unless the clock is the left-aligned one and the band
+        // (centred) starts clear of it
+        const bool leftClock = kLooks[ClockStyle()].left;
+        if (band && side == 2 && !lay.empty() && (!leftClock || bx < 540)) shiftY = bandH + G;
     }
     const double span = !band && groups ? groups * groupW + (groups - 1) * G : 0;   // the columns' width
     if (!lay.empty()) {   // a soft dark fade from the widgets' edge (the cards themselves carry the contrast)
@@ -2101,8 +2104,8 @@ static void DrawOverlay(Dib& out) {
                 }
             } else now(93);
             break; }
-        case W_AI: {   // Pulse AI limits: per account, a ring for the 5-hour and the weekly limit (blue, yellow from 60 %, red
-                       // towards 100), the time to each reset; the active account has a blue dot
+        case W_AI: {   // AI limits: per account, two rings in one, the outer the 5-hour limit, the inner the weekly one
+                       // (Pulse's colours: blue, yellow from 60 %, red towards 100); the active account has a blue dot
             const size_t n = std::min<size_t>(in.ai.size(), 3);
             auto usage = [&](int pct) -> uint32_t {
                 if (pt.mode) return pt.rgb;
@@ -2110,56 +2113,72 @@ static void DrawOverlay(Dib& out) {
                 const double t = std::clamp((pct - 85) / 15.0, 0.0, 1.0);
                 return 0xFF0000u | uint32_t(204 + (69 - 204) * t) << 8 | uint32_t(58 * t);
             };
-            auto ring = [&](double x, double y, double r, double sw, int pct, double numPt) {
-                tracks.push_back({DX(x), DY(y), K(r * f), float(sw * f * k)});
-                if (pct >= 0) { arc(usage(pct), DX(x), DY(y), K(r * f), float(sw * f * k), pct); Tx(DP(numPt, FW_BOLD), std::to_wstring(pct), DX(x), DY(y), BOX); }
-                else Tx(DP(numPt, FW_BOLD), L"\x2014", DX(x), DY(y), BOX, 1);
+            auto dual = [&](const LockInfo::Row& a, double x, double y, double r, double sw) {   // outer 5-hour, inner weekly
+                const double ri = r - sw * 1.5; const float w = float(sw * f * k);
+                tracks.push_back({DX(x), DY(y), K(r * f), w}); tracks.push_back({DX(x), DY(y), K(ri * f), w});
+                if (a.five >= 0) arc(usage(a.five), DX(x), DY(y), K(r * f), w, a.five);
+                arc(usage(a.pct), DX(x), DY(y), K(ri * f), w, a.pct);
             };
-            auto who = [&](const LockInfo::Row& a, double x, double base, double size, double maxW, int ink) {   // the account; a dot when active
-                HFONT fo = DP(size, FW_NORMAL); double tx = x;
-                if (a.active) { disc(accent, DX(x + 3.5), DY(base - 0.467 * size), std::max(2, K(3.5 * f))); tx += 11; }
-                const std::wstring label = a.acct.empty() ? a.name : a.acct;
-                Tx(fo, Fit(fo, label, K((maxW - (tx - x)) * f)), DX(tx), DY(base), TA_LEFT, ink);
+            auto pc = [](int p) { return p >= 0 ? std::to_wstring(p) + L"%" : std::wstring(L"\x2014"); };
+            auto label = [](const LockInfo::Row& a, bool shortName) {   // "binoli.shah", or just "Binoli"
+                std::wstring l = a.acct.empty() ? a.name : a.acct;
+                if (shortName) { size_t e = l.find_first_of(L".@0123456789"); if (e != std::wstring::npos && e > 0) l = l.substr(0, e); if (!l.empty()) l[0] = towupper(l[0]); }
+                return l;
             };
-            if (wide && tall) {                                              // Pulse: exactly
-                Tx(DP(7.5, FW_MEDIUM), L"5-hour", DX(160), DY(15), BOX, 1);
-                Tx(DP(7.5, FW_MEDIUM), L"Weekly", DX(214), DY(15), BOX, 1);
+            auto who = [&](const LockInfo::Row& a, double x, double base, double size, int maxPx, int ink, bool shortName) {   // the account; a dot when active
+                HFONT fo = DP(size, FW_NORMAL); int tx = DX(x);
+                if (a.active) { disc(accent, DX(x + 3.5), DY(base - 0.467 * size), std::max(2, K(3.5 * f))); tx = DX(x + 11); }
+                Tx(fo, Fit(fo, label(a, shortName), maxPx - (tx - DX(x))), tx, DY(base), TA_LEFT, ink);
+            };
+            if (wide && tall) {                                              // 2x2: rings, the account, both limits and their resets
+                const double x5 = 178, xw = 224;
+                Tx(DP(7.5, FW_MEDIUM), L"5-hour", DX(x5), DY(15), BOX, 1);
+                Tx(DP(7.5, FW_MEDIUM), L"Weekly", DX(xw), DY(15), BOX, 1);
                 for (size_t i = 0; i < n; i++) {
                     const auto& a = in.ai[i]; const double c = 56 + 71.5 * double(i);
-                    Tx(DP(10.5, FW_MEDIUM), a.name, DX(16), DT(c - 18, 10.5), TA_LEFT);
-                    who(a, 16, c + 2 + 1.27 * 8.5, 8.5, 118, 1);
-                    ring(160, c, 19, 4.5, a.five, 10.5); ring(214, c, 19, 4.5, a.pct, 10.5);
-                    HFONT fc = DP(8, FW_MEDIUM);
-                    Tx(fc, a.five >= 0 ? left(a.fiveAt) : L"", DX(160), DT(c + 25, 8), TA_CENTER);
-                    Tx(fc, left(a.weekAt), DX(214), DT(c + 25, 8), TA_CENTER);
+                    dual(a, 37, c, 23, 5);
+                    Tx(DP(10.5, FW_MEDIUM), a.name, DX(72), DT(c - 18, 10.5), TA_LEFT);
+                    who(a, 72, c + 2 + 1.27 * 8.5, 8.5, K((x5 - 22 - 72) * f), 1, false);
+                    HFONT fp = DP(12, FW_BOLD), fr = DP(7.5, FW_MEDIUM);
+                    Tx(fp, pc(a.five), DX(x5), DM(c - 4, 12), TA_CENTER, a.five >= 0 ? 0 : 1);
+                    Tx(fp, pc(a.pct), DX(xw), DM(c - 4, 12), TA_CENTER);
+                    Tx(fr, a.five >= 0 ? left(a.fiveAt) : L"", DX(x5), DM(c + 14, 7.5), TA_CENTER, 1);
+                    Tx(fr, left(a.weekAt), DX(xw), DM(c + 14, 7.5), TA_CENTER, 1);
                     if (i + 1 < n) hairAt(c + 36);
                 }
-            } else if (wide) {                                               // 2x1: a row each, the two rings
-                Tx(DP(6.5, FW_MEDIUM), L"5-hour", DX(184), DY(11), BOX, 1);
-                Tx(DP(6.5, FW_MEDIUM), L"Weekly", DX(226), DY(11), BOX, 1);
+            } else if (wide) {                                               // 2x1: a row each: rings, the account, both limits
+                const double x5 = 186, xw = 228;
+                Tx(DP(6.5, FW_MEDIUM), L"5-hour", DX(x5), DY(11), BOX, 1);
+                Tx(DP(6.5, FW_MEDIUM), L"Weekly", DX(xw), DY(11), BOX, 1);
                 for (size_t i = 0; i < n; i++) {
                     const auto& a = in.ai[i]; const double c = 38 + 29 * double(i);
-                    who(a, 14, c + 0.467 * 8.5, 8.5, 150, 0);
-                    ring(184, c, 11, 3, a.five, 7); ring(226, c, 11, 3, a.pct, 7);
+                    dual(a, 25, c, 11.5, 2.8);
+                    who(a, 44, c + 0.467 * 8.5, 8.5, K((x5 - 20 - 44) * f), 0, false);
+                    HFONT fp = DP(8.5, FW_BOLD);
+                    Tx(fp, pc(a.five), DX(x5), DM(c, 8.5), TA_CENTER, a.five >= 0 ? 0 : 1);
+                    Tx(fp, pc(a.pct), DX(xw), DM(c, 8.5), TA_CENTER);
                 }
-            } else if (tall) {                                               // 1x2: each account, its two rings, their resets
-                Tx(DP(7, FW_MEDIUM), L"5-hour", DX(36), DY(13), BOX, 1);
-                Tx(DP(7, FW_MEDIUM), L"Weekly", DX(84), DY(13), BOX, 1);
+            } else if (tall) {                                               // 1x2: the account; rings beside both limits and resets
                 for (size_t i = 0; i < n; i++) {
-                    const auto& a = in.ai[i]; const double ry = 24 + 75 * double(i);
-                    who(a, 12, ry + 12, 8, 96, 0);
-                    ring(36, ry + 38, 16, 4, a.five, 9); ring(84, ry + 38, 16, 4, a.pct, 9);
-                    HFONT fc = DP(7, FW_MEDIUM);
-                    Tx(fc, a.five >= 0 ? left(a.fiveAt) : L"", DX(36), DY(ry + 67), TA_CENTER, 1);
-                    Tx(fc, left(a.weekAt), DX(84), DY(ry + 67), TA_CENTER, 1);
-                    if (i + 1 < n) hairAt(ry + 73);
+                    const auto& a = in.ai[i]; const double ry = 12 + 79 * double(i), cy = ry + 46;
+                    who(a, 12, ry + 14, 8, K(96 * f), 0, false);
+                    dual(a, 30, cy, 18, 4.2);
+                    HFONT fl = DP(6.5, FW_MEDIUM), fp = DP(9, FW_BOLD), fr = DP(6.5, FW_MEDIUM);
+                    Tx(fl, L"5h", DX(57), DM(cy - 13, 6.5), TA_LEFT, 1); Tx(fp, pc(a.five), DX(108), DM(cy - 13, 9), TA_RIGHT, a.five >= 0 ? 0 : 1);
+                    Tx(fr, a.five >= 0 ? left(a.fiveAt) : L"", DX(108), DM(cy - 2, 6.5), TA_RIGHT, 1);
+                    Tx(fl, L"Wk", DX(57), DM(cy + 11, 6.5), TA_LEFT, 1); Tx(fp, pc(a.pct), DX(108), DM(cy + 11, 9), TA_RIGHT);
+                    Tx(fr, left(a.weekAt), DX(108), DM(cy + 22, 6.5), TA_RIGHT, 1);
+                    if (i + 1 < n) hairAt(ry + 79);
                 }
-            } else {                                                         // 1x1: each account's week
-                Tx(DP(6.5, FW_MEDIUM), L"Weekly", DX(98), DY(11), BOX, 1);
+            } else {                                                         // 1x1: a row each: rings, the name, both numbers
+                Tx(DP(6.5, FW_MEDIUM), L"5h / week", DX(106), DM(12, 6.5), TA_RIGHT, 1);
                 for (size_t i = 0; i < n; i++) {
                     const auto& a = in.ai[i]; const double c = 37 + 29 * double(i);
-                    who(a, 14, c + 0.467 * 8, 8, 66, 0);
-                    ring(98, c, 11, 3, a.pct, 7);
+                    dual(a, 21, c, 9.5, 2.4);
+                    HFONT fv = DP(7, FW_BOLD);
+                    const std::wstring v = (a.five >= 0 ? std::to_wstring(a.five) : std::wstring(L"\x2014")) + L"/" + std::to_wstring(a.pct);
+                    Tx(fv, v, DX(106), DM(c, 7), TA_RIGHT);
+                    who(a, 35, c + 0.467 * 7.5, 7.5, DX(106) - DX(35) - TW(fv, v) - K(4 * f), 0, true);
                 }
             }
             break; }        case W_MUSIC: {   // a white disc with a note, the song and the artist (Spotify)
@@ -2374,12 +2393,13 @@ static void DrawOverlay(Dib& out) {
                 if (!cur.empty()) lines.push_back(cur);
                 return lines;
             };
-            double size = wide && tall ? 20 : wide || tall ? 14 : 11; std::vector<std::wstring> lines; HFONT fq = nullptr;
+            double size = wide && tall ? 16 : wide || tall ? 13 : 10.5; std::vector<std::wstring> lines; HFONT fq = nullptr;
             for (; size >= 6; size -= 0.5) {   // the largest size at which it fits
                 fq = DP(size, FW_MEDIUM); lines = wrap(fq, q[0], K(boxW * f));
                 if (lines.size() * size * 1.75 <= boxH) break;
             }
-            for (size_t i = 0; i < lines.size(); i++) Tx(fq, lines[i], DX(14), DT(top + i * size * 1.75, size), TA_LEFT);
+            const double lift = std::max(0.0, (boxH - lines.size() * size * 1.75) / 2);   // short quotes sit in the middle
+            for (size_t i = 0; i < lines.size(); i++) Tx(fq, lines[i], DX(14), DT(top + lift + i * size * 1.75, size), TA_LEFT);
             Tx(DP(7.5, FW_NORMAL), L"\x2014 " + std::wstring(q[1]), DX(14), DT(LH - 22, 7.5), TA_LEFT, 1);
             break; }        }
     }

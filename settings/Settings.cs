@@ -188,7 +188,7 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
         new() { Id = "github",   Name = "GitHub",       Description = "Your contributions over the last 13 weeks", Glyph = "" },
         new() { Id = "analog",   Name = "Analog clock", Description = "A small clock face",                       Glyph = "" },
         new() { Id = "calendar", Name = "Calendar",     Description = "This month, with today marked",            Glyph = "" },
-        new() { Id = "ai",       Name = "AI limits",    Description = "Claude weekly usage and its pace",          Glyph = "" },
+        new() { Id = "ai",       Name = "AI limits",    Description = "Outer ring 5-hour, inner ring weekly",      Glyph = "" },
         new() { Id = "battery",  Name = "Battery",      Description = "Laptop, phone and Bluetooth devices",      Glyph = "" },
         new() { Id = "weather",  Name = "Weather",      Description = "Now and the next four days",               Glyph = "" },
         new() { Id = "image",    Name = "Image",        Description = "Your pictures, one at a time",                 Glyph = "" },
