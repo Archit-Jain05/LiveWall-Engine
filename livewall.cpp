@@ -1310,7 +1310,7 @@ static void DrawOverlay(Dib& out) {
         for (size_t i = 0; i < n; i++) { int c = m.px[i] >> 8 & 255; if (c) Blend(out.px[i], r, g, b, c * a / 255); }
     };
 
-    // ---------- the big clock: tall condensed SF Pro, frosted white, cut by the buildings (depth effect) ----------
+    // ---------- the big clock: tall condensed SF Pro, solid white, cut by the buildings (depth effect) ----------
     {
         const int top = K(112), capH = K(350);
         HFONT probe = MakeFont(gL.faceBold, 1000, gL.fwBold);
@@ -1398,14 +1398,11 @@ static void DrawOverlay(Dib& out) {
             for (size_t i = 0; i < cov.size(); i++)
                 if (pid[i] >= 0 && pArea[pid[i]] < 0.15 * gArea[glyphOf[pid[i]]]) cov[i] = 0;
         }
-        for (int y = y0; y < y1; y++) {
-            double t = std::clamp((y - top) / double(capH), 0.0, 1.0);
-            int ga = int(165 - 140 * t * t);   // frosted glass: bright at the top, fading into the scene at the bottom
+        for (int y = y0; y < y1; y++)   // solid white (only the anti-aliased edges blend)
             for (int x = 0; x < W; x++) {
                 int c = cov[size_t(y - y0) * W + x]; if (!c) continue;
-                Blend(out.px[size_t(y) * W + x], 236, 238, 244, c * ga / 255);
+                Blend(out.px[size_t(y) * W + x], 244, 245, 248, c);
             }
-        }
     }
     // ---------- header: lock + short date ----------
     wchar_t ds[48]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd MMM d", ds, 48, nullptr);
@@ -1843,12 +1840,16 @@ static SERVICE_STATUS_HANDLE gSvc;
 static SERVICE_STATUS gSt{SERVICE_WIN32_OWN_PROCESS};
 static HANDLE gStop;
 static SRWLOCK gProcLock = SRWLOCK_INIT;
-static std::map<DWORD, HANDLE> gProcs;
+// One overlay per session. Launches run on their own threads and can overlap (a lock right after a video change):
+// each takes a ticket when its event arrives, and only the newest one's process may stay.
+struct Overlay { HANDLE h; LONG gen; };
+static std::map<DWORD, Overlay> gProcs;
+static volatile LONG gGen;
 
 static void KillOverlay(DWORD sess) {
     AcquireSRWLockExclusive(&gProcLock);
     auto it = gProcs.find(sess);
-    if (it != gProcs.end()) { TerminateProcess(it->second, 0); CloseHandle(it->second); gProcs.erase(it); }
+    if (it != gProcs.end()) { TerminateProcess(it->second.h, 0); CloseHandle(it->second.h); gProcs.erase(it); }
     ReleaseSRWLockExclusive(&gProcLock);
 }
 
@@ -2034,6 +2035,7 @@ static bool SignalLock(DWORD sess) {
 static DWORD WINAPI LaunchOverlay(LPVOID p) {
     DWORD sess = DWORD((UINT_PTR)p >> 1);
     bool standby = (UINT_PTR)p & 1;
+    LONG gen = InterlockedIncrement(&gGen);
     Log(L"svc: %ls overlay for session %lu", standby ? L"standby" : L"immediate", sess);
     KillOverlay(sess);
     HANDLE ut = nullptr;
@@ -2060,8 +2062,17 @@ static DWORD WINAPI LaunchOverlay(LPVOID p) {
     PROCESS_INFORMATION pi{};
     if (CreateProcessAsUserW(tok, nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
-        AcquireSRWLockExclusive(&gProcLock); gProcs[sess] = pi.hProcess; ReleaseSRWLockExclusive(&gProcLock);
-        Log(L"svc: overlay pid %lu on %ls, session %lu (%ls)", pi.dwProcessId, desk.c_str(), sess, standby ? L"standby" : user ? L"locked" : L"sign-in screen");
+        AcquireSRWLockExclusive(&gProcLock);
+        auto it = gProcs.find(sess); bool stale = it != gProcs.end() && it->second.gen > gen;
+        if (stale) TerminateProcess(pi.hProcess, 0);   // a newer launch for this session already finished
+        else {
+            if (it != gProcs.end()) { TerminateProcess(it->second.h, 0); CloseHandle(it->second.h); }   // an older one that raced us
+            gProcs[sess] = {pi.hProcess, gen};
+        }
+        ReleaseSRWLockExclusive(&gProcLock);
+        if (stale) CloseHandle(pi.hProcess);
+        Log(L"svc: overlay pid %lu on %ls, session %lu (%ls)%ls", pi.dwProcessId, desk.c_str(), sess, standby ? L"standby" : user ? L"locked" : L"sign-in screen",
+            stale ? L": superseded, closed" : L"");
     } else Log(L"svc: CreateProcessAsUser failed %lu", GetLastError());
     CloseHandle(tok);
     return 0;
@@ -2147,7 +2158,7 @@ static void WINAPI SvcMain(DWORD, LPWSTR*) {
     SeeThrough(false);   // stop or shutdown: Windows must show the still on its own again
     SkipLockApp(WTSGetActiveConsoleSessionId(), false);
     AcquireSRWLockExclusive(&gProcLock);
-    for (auto& pr : gProcs) { TerminateProcess(pr.second, 0); CloseHandle(pr.second); }
+    for (auto& pr : gProcs) { TerminateProcess(pr.second.h, 0); CloseHandle(pr.second.h); }
     gProcs.clear();
     ReleaseSRWLockExclusive(&gProcLock);
     gSt.dwCurrentState = SERVICE_STOPPED; SetServiceStatus(gSvc, &gSt);
