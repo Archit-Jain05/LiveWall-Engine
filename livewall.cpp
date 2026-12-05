@@ -42,6 +42,7 @@
 static const wchar_t* APP_KEY = L"Software\\LiveWall";
 static const wchar_t* SVC_NAME = L"LiveWallLock";
 static const wchar_t* CSP_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PersonalizationCSP";
+static const wchar_t* PERS_POL = L"SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization";
 static const wchar_t* NO_PICTURE = L"none";   // lock picture path while see-through (see SeeThrough)
 static const GUID GUID_POWER_SAVING_STATUS_ = {0xE00958C0, 0xC213, 0x4ACE, {0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5}};
 
@@ -75,6 +76,9 @@ static DWORD RegDw(HKEY root, const std::wstring& sub, const wchar_t* name, DWOR
 static void SetStr(const wchar_t* name, const std::wstring& v) {
     RegSetKeyValueW(HKEY_CURRENT_USER, APP_KEY, name, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2));
 }
+// Windows' own lock picture switched off (NoLockScreen, set with the see-through lock): its sign-in window sits ready
+// with the password box under our lock screen, so a key press hands over at once (nothing of Windows' slides by).
+static bool Curtainless() { return RegDw(HKEY_LOCAL_MACHINE, PERS_POL, L"NoLockScreen", 0) == 1; }
 static void SetDw(const wchar_t* name, DWORD v) {
     RegSetKeyValueW(HKEY_CURRENT_USER, APP_KEY, name, REG_DWORD, &v, 4);
 }
@@ -666,7 +670,7 @@ static void StopDesktop() {
 }
 static void Update() {
     if (!gHost) return;   // work mode
-    bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
+    bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 0);
     bool keep = RegDw(HKEY_CURRENT_USER, APP_KEY, L"KeepPlaying", 0);   // "Keep playing when covered" (costs a little battery)
     bool play = !gManualPause && !gLocked && !gDisplayOff && (!gCovered || keep) && !OnBatteryOrSaver(pob);
     if (play != gDesk.wantPlay) {
@@ -793,13 +797,13 @@ static const ClockLook kLooks[] = {
     {L"Tall",           100, FW_BOLD,   400, 118, 1.70, 0.022, 0.003, 0.010, 0.155, true,  false, false, 1},
     {L"Rounded",        100, FW_MEDIUM, 150, 112, 1.00, 0.000, 0.042, 0.035, 0.17,  true,  false, true,  2},
     {L"Compressed",     100, FW_BOLD,   560, 118, 1.65, 0.016, 0.003, 0.030, 0.00,  false, false, false, 3},
-    {L"Classic (left)", 100, FW_NORMAL, 112, 430, 1.00, 0.000, 0.014, 0.030, 0.13,  true,  true,  false, 0},
+    {L"Classic (left)", 100, FW_NORMAL, 112, 410, 1.00, 0.000, 0.014, 0.030, 0.13,  true,  true,  false, 0},
 };enum { C_STYLE = 50, C_COLOR = 60, C_WIDGET = 70 };
 static const wchar_t* kWidgets[] = {L"Calendar", L"Weather", L"Claude usage", L"Now playing", L"Battery", L"Analog clock"};   // WidgetMask bits
 static COLORREF gCustomColors[16];   // the colour picker's custom swatches, this session
 
 static void ShowMenu(HWND h) {
-    bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
+    bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 0);
     bool lockOn = RegDw(HKEY_CURRENT_USER, APP_KEY, L"LockEnabled", 1);
     bool autostart = !RegStr(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall").empty();
     bool svc = ServiceInstalled();
@@ -1015,6 +1019,7 @@ struct Lock {
     D3DPlayer player;
     RECT mon{};
     bool preview = false, pob = false, shown = true, displayOff = false, signin = false, fading = false, fadeIn = false;
+    bool swapping = false; DWORD swapStart = 0; std::vector<uint8_t> lg0, lgPrev;   // waiting for LogonUI's password screen
     DWORD inputAt = 0, startTick = 0, fadeAt = 0;
     std::vector<uint8_t> depth;   // building mask at screen size (255 = in front of the clock); empty = no depth effect
     int todayX = 0, todayY = 0;   // calendar: centre of today's circle (set while laying out the text)
@@ -1134,57 +1139,61 @@ static std::wstring PulseStr(const wchar_t* name) {
     return v;
 }
 
-// The user's "Pause on battery" choice, read live (a parked overlay can run for hours after it was started).
-static bool LockPob() {
-    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
-    return sid.empty() ? gL.pob : RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"PauseOnBattery", 1) != 0;
+// The user's lock settings (tray). The lock screen runs as SYSTEM and reads them from the user's own registry
+// (HKU\<sid>, live). Before they have signed in (boot) that isn't loaded, so the service keeps a copy in
+// HKLM\SOFTWARE\LiveWall\User (MirrorUserSettings). --render (no service yet): HKCU.
+static const wchar_t* USER_COPY = L"SOFTWARE\\LiveWall\\User";
+static bool UserHiveLoaded(const std::wstring& sid) {
+    HKEY k; if (RegOpenKeyExW(HKEY_USERS, sid.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    RegCloseKey(k); return true;
 }
+static DWORD UserSetting(const wchar_t* name, DWORD def) {
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    if (sid.empty()) return RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", name, def);
+    if (UserHiveLoaded(sid)) return RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", name, def);
+    return RegDw(HKEY_LOCAL_MACHINE, USER_COPY, name, def);
+}
+static void MirrorUserSettings(const std::wstring& sid) {
+    if (sid.empty() || !UserHiveLoaded(sid)) return;
+    static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode"};
+    std::wstring uk = sid + L"\\Software\\LiveWall";
+    for (auto n : names) {
+        DWORD v = 0, sz = sizeof v;
+        if (RegGetValueW(HKEY_USERS, uk.c_str(), n, RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS)
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_DWORD, &v, sizeof v);
+        else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);   // not set: the default applies
+    }
+    std::wstring t = RegStr(HKEY_USERS, sid + L"\\Control Panel\\International", L"sShortTime");
+    if (!t.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, L"sShortTime", REG_SZ, t.c_str(), DWORD((t.size() + 1) * 2));
+}
+// The user's "Pause on battery" choice, read live (a parked overlay can run for hours after it was started).
+static bool LockPob() { return UserSetting(L"PauseOnBattery", gL.pob) != 0; }
 
 // Work mode (tray): the lock screen keeps its clock and widgets on the still frame, with no video loaded.
-static bool OverlayWorkMode() {
-    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
-    return !sid.empty() && RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"WorkMode", 0) != 0;
-}
+static bool OverlayWorkMode() { return UserSetting(L"WorkMode", 0) != 0; }
 
 // Tray switch "Depth effect": the automatic mask only really understands outdoor scenes with sky, so the user can
 // turn it off for a video where the cut looks wrong. HKU\<sid> from the SYSTEM overlay, HKCU for --render.
-static bool DepthEnabled() {
-    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
-    if (!sid.empty()) return RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", L"DepthEffect", 1) != 0;
-    return RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"DepthEffect", 1) != 0;
-}
+static bool DepthEnabled() { return UserSetting(L"DepthEffect", 1) != 0; }
 
-// The tray's clock style, and whether the user's Windows shows a 24-hour clock (HKU\<sid> from the SYSTEM overlay,
-// whose own locale is not the user's; HKCU for --render).
-static std::wstring UserKey(const wchar_t* sub) {
-    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
-    return sid.empty() ? L"" : sid + L"\\" + sub;
-}
+// The tray's clock style, and whether the user's Windows shows a 24-hour clock (the SYSTEM overlay's own locale is
+// not the user's).
 static int ClockStyle() {
-    std::wstring k = UserKey(L"Software\\LiveWall");
-    DWORD v = k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"ClockStyle", 0) : RegDw(HKEY_USERS, k.c_str(), L"ClockStyle", 0);
+    DWORD v = UserSetting(L"ClockStyle", 0);
     if (const char* e = getenv("LW_STYLE")) v = DWORD(atoi(e));   // --render tests
     return int(std::min<DWORD>(v, 3));
 }
 // Tray "Lock clock colour": CLR_INVALID = match the wallpaper (tint), else a colour the user picked.
-static COLORREF ClockColorSetting() {
-    std::wstring k = UserKey(L"Software\\LiveWall");
-    return k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"ClockColor", CLR_INVALID) : RegDw(HKEY_USERS, k.c_str(), L"ClockColor", CLR_INVALID);
-}
+static COLORREF ClockColorSetting() { return UserSetting(L"ClockColor", CLR_INVALID); }
 // Tray "Lock screen widgets": one bit each, in column order (see kWidgets).
-static DWORD WidgetMask() {
-    std::wstring k = UserKey(L"Software\\LiveWall");
-    return k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"Widgets", 0x3F) : RegDw(HKEY_USERS, k.c_str(), L"Widgets", 0x3F);
-}
+static DWORD WidgetMask() { return UserSetting(L"Widgets", 0x3F); }
 // Tray "Lock screen widgets > Right side": the widget column on the right edge instead of the left.
-static bool WidgetsRight() {
-    std::wstring k = UserKey(L"Software\\LiveWall");
-    return (k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"WidgetsRight", 0) : RegDw(HKEY_USERS, k.c_str(), L"WidgetsRight", 0)) != 0;
-}
+static bool WidgetsRight() { return UserSetting(L"WidgetsRight", 0) != 0; }
 static std::wstring UserShortTime() {
-    std::wstring k = UserKey(L"Control Panel\\International");
-    return k.empty() ? RegStr(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortTime", L"HH:mm")
-                     : RegStr(HKEY_USERS, k.c_str(), L"sShortTime", L"HH:mm");
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    if (sid.empty()) return RegStr(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortTime", L"HH:mm");
+    if (UserHiveLoaded(sid)) return RegStr(HKEY_USERS, sid + L"\\Control Panel\\International", L"sShortTime", L"HH:mm");
+    return RegStr(HKEY_LOCAL_MACHINE, USER_COPY, L"sShortTime", L"HH:mm");
 }
 
 struct LockInfo {
@@ -1622,7 +1631,7 @@ static void DrawOverlay(Dib& out) {
     if (!LK.left && !LK.dateBelow) Tx(F(20, FW_BOLD), ds, W / 2, K(91), TA_CENTER);
     if (LK.left) {
         wchar_t dl[64]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd d MMMM", dl, 64, nullptr); _wcsupr(dl);
-        Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top) - K(22), TA_LEFT);
+        Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top + LK.cap + 34), TA_LEFT);   // under the digits
     }
     // ---------- left column: blocks the user can hide (tray); the ones below move up ----------
     const int cw = K(168), x0 = right ? W - K(56) - cw : K(56), xr = x0 + cw;
@@ -1805,7 +1814,7 @@ static void LockShow(bool show) {
     gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
 }
 
-enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, WM_APP_INPUT = WM_APP + 7, WM_APP_REDRAW = WM_APP + 9 };
+enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, T_SWAP = 14, WM_APP_INPUT = WM_APP + 7, WM_APP_REDRAW = WM_APP + 9 };
 // Weather refresh in the background while the lock screen is up (cache older than 30 min), then redraw.
 static volatile LONG gWxBusy;
 static void WeatherRefresh() {
@@ -1830,6 +1839,50 @@ static bool Snapshot(Dib& out) {
     }
     return true;
 }
+// What LogonUI's window shows, as a coarse grey thumbnail (64 x 36): to see when its own transition has finished.
+static bool LogonLook(HWND logon, std::vector<uint8_t>& out) {
+    RECT r; if (!GetWindowRect(logon, &r) || r.right - r.left < 64 || r.bottom - r.top < 36) return false;
+    Dib d(r.right - r.left, r.bottom - r.top);
+    if (!PrintWindow(logon, d.dc, 2 /* PW_RENDERFULLCONTENT */)) return false;
+    GdiFlush(); out.assign(64 * 36, 0);
+    for (int y = 0; y < 36; y++) for (int x = 0; x < 64; x++) {
+        uint32_t c = d.px[size_t(y * d.h / 36) * d.w + x * d.w / 64];
+        out[y * 64 + x] = uint8_t(((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10);
+    }
+    return true;
+}
+static double LookDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    if (a.size() != b.size() || a.empty()) return 0;
+    double s = 0; for (size_t i = 0; i < a.size(); i++) s += abs(int(a[i]) - int(b[i]));
+    return s / a.size();
+}
+static void StartFade(bool in);
+// Hand the screen to LogonUI's password box: the curtain (a frozen copy of the screen) fades out over it, the video
+// stays behind it.
+static void SignInSwap() {
+    gL.swapping = false; gL.signin = true;
+    Dib snap(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
+    bool fade = false;   // frozen copy of the screen as it is (video + clock): swapping it in looks like no change
+    if (HDC scr = GetDC(nullptr)) {   // one grab of the screen (~15 ms); a redraw of the clock would take ~150 ms
+        BitBlt(snap.dc, 0, 0, snap.w, snap.h, scr, gL.mon.left, gL.mon.top, SRCCOPY | CAPTUREBLT); ReleaseDC(nullptr, scr); GdiFlush();
+        uint32_t any = 0; size_t n = size_t(snap.w) * snap.h;
+        for (size_t i = 0; i < n; i++) snap.px[i] |= 0xFF000000u;
+        for (size_t i = 0; i < n; i += 61) any |= snap.px[i] & 0xFFFFFF;
+        fade = any != 0;
+    }
+    if (!fade) fade = Snapshot(snap);
+    if (fade) ShowLayer(snap, 255); else ShowWindow(gL.over, SW_HIDE);
+    // Sit directly BEHIND the sign-in window. See-through mode: LogonUI paints no backdrop, so the video keeps
+    // playing behind the password box. Otherwise (boot) its backdrop is opaque: don't decode what nobody sees.
+    bool see = RegStr(HKEY_LOCAL_MACHINE, CSP_KEY, L"LockScreenImagePath") == NO_PICTURE;
+    HWND logon = FindWindowW(L"LogonUI Logon Window", nullptr);
+    if (logon) SetWindowPos(logon, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   // its password box back on top
+    SetWindowPos(gL.video, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (logon) SetWindowPos(gL.video, logon, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    gL.player.Set(see && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
+    if (fade) StartFade(false);
+    Log(L"sign-in layout: curtain %ls, video %ls behind LogonUI (%p)", fade ? L"fading out" : L"hidden (no snapshot)", see ? L"playing" : L"paused", logon);
+}
 static void StartFade(bool in) {
     gL.fading = true; gL.fadeIn = in; gL.fadeAt = GetTickCount();
     SetTimer(gL.video, T_FADE, 15, nullptr);
@@ -1839,8 +1892,13 @@ static void StartFade(bool in) {
 static POINT gAnchor; static bool gAnchorSet;
 static LRESULT CALLBACK KbHook(int code, WPARAM w, LPARAM l) {
     auto* k = (KBDLLHOOKSTRUCT*)l;
-    if (code == HC_ACTION && (w == WM_KEYDOWN || w == WM_SYSKEYDOWN) && !(k->flags & LLKHF_INJECTED))
+    if (code == HC_ACTION && (w == WM_KEYDOWN || w == WM_SYSKEYDOWN) && !(k->flags & LLKHF_INJECTED)) {
         PostMessageW(gL.video, WM_APP_INPUT, 0, k->vkCode);
+        // With Windows' lock picture off, the password box already has the keyboard: the key that only wakes the
+        // sign-in (space, Enter, Esc) must not land in it. Letters do, as on a normal Windows lock screen.
+        bool wake = k->vkCode == VK_SPACE || k->vkCode == VK_RETURN || k->vkCode == VK_ESCAPE;
+        if (wake && gL.shown && !gL.signin && !gL.swapping && !gL.preview && GetTickCount() - gL.startTick >= 1500 && Curtainless()) return 1;
+    }
     return CallNextHookEx(nullptr, code, w, l);
 }
 static LRESULT CALLBACK MsHook(int code, WPARAM w, LPARAM l) {
@@ -1862,6 +1920,18 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: if (h == gL.video) gL.player.Paint(h); else { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); } return 0;
     case WM_TIMER:
+        if (w == T_SWAP) {   // waiting for LogonUI's password screen (key pressed on the curtain)
+            HWND logon = FindWindowW(L"LogonUI Logon Window", nullptr); std::vector<uint8_t> cur;
+            DWORD el = GetTickCount() - gL.swapStart;
+            bool ok = gL.swapping && logon && LogonLook(logon, cur);
+            double moved = ok ? LookDiff(cur, gL.lg0) : 0, step = ok ? LookDiff(cur, gL.lgPrev) : 0;
+            if (ok) gL.lgPrev = cur;
+            if (!ok || (moved > 8 && step < 1.0) || el > 900) {   // changed, then still for one look; or give up waiting
+                KillTimer(h, T_SWAP);
+                if (gL.swapping) { Log(L"sign-in: LogonUI ready after %lu ms (changed %.1f, last step %.1f)", el, moved, step); SignInSwap(); }
+            }
+            return 0;
+        }
         if (w == T_FADE) {
             DWORD el = GetTickCount() - gL.fadeAt;
             double t = std::min(1.0, el / 250.0); t = t * t * (3 - 2 * t);   // 250 ms, eased
@@ -1907,27 +1977,14 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (GetTickCount() - gL.startTick < 1500) return 0;   // ignore the tail of Win+L itself
         gL.inputAt = GetTickCount();
         if (gL.preview) { PostQuitMessage(0); return 0; }
-        if (gL.shown && !gL.signin) {   // password box is about to appear: the curtain fades out over it, the video stays around it
-            gL.signin = true;
-            Dib snap(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
-            bool fade = Snapshot(snap);   // frozen copy of the screen as it is: swapping it in looks like no change
-            if (fade) ShowLayer(snap, 255); else ShowWindow(gL.over, SW_HIDE);
-            // Sit directly BEHIND the sign-in window. See-through mode: LogonUI paints no backdrop, so the video keeps
-            // playing behind the password box. Otherwise (boot) its backdrop is opaque: don't decode what nobody sees.
-            bool see = RegStr(HKEY_LOCAL_MACHINE, CSP_KEY, L"LockScreenImagePath") == NO_PICTURE;
+        if (gL.shown && !gL.signin && !gL.swapping) {
+            // The password box is coming. LogonUI first slides its own lock picture away (Windows' cached, possibly
+            // old picture): keep our curtain on top until LogonUI's window has changed and settled, then swap.
             HWND logon = FindWindowW(L"LogonUI Logon Window", nullptr);
-            if (logon) SetWindowPos(logon, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   // its password box back on top
-            SetWindowPos(gL.video, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            if (logon) SetWindowPos(gL.video, logon, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            gL.player.Set(see && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
-            if (fade) StartFade(false);
-            Log(L"sign-in layout: curtain %ls, video %ls behind LogonUI (%p)", fade ? L"fading out" : L"hidden (no snapshot)", see ? L"playing" : L"paused", logon);
+            gL.swapping = true; gL.swapStart = GetTickCount();
+            if (!Curtainless() && logon && LogonLook(logon, gL.lg0)) { gL.lgPrev = gL.lg0; SetTimer(h, T_SWAP, 40, nullptr); }
+            else SignInSwap();
             return 0;
-        }
-        if (false) {
-            Log(L"overlay hidden by %ls (%llu)", w == 0 ? L"key" : w == 1 ? L"mouse move" : L"mouse button", (unsigned long long)l);
-            gAnchorSet = false;
-            LockShow(false);                           // get out of the way of sign-in
         }
         return 0; }
     case WM_POWERBROADCAST:
@@ -2167,8 +2224,13 @@ static void SeeThrough(bool on) {
     std::wstring img = on ? NO_PICTURE : RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockImage");
     if (!img.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, CSP_KEY, L"LockScreenImagePath", REG_SZ, img.c_str(), DWORD((img.size() + 1) * 2));
     DWORD one = 1;
-    if (on) RegSetKeyValueW(HKEY_LOCAL_MACHINE, POL_KEY, L"DisableLogonBackgroundImage", REG_DWORD, &one, 4);
-    else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, POL_KEY, L"DisableLogonBackgroundImage");
+    if (on) {
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, POL_KEY, L"DisableLogonBackgroundImage", REG_DWORD, &one, 4);
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, PERS_POL, L"NoLockScreen", REG_DWORD, &one, 4);   // see Curtainless
+    } else {
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, POL_KEY, L"DisableLogonBackgroundImage");
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, PERS_POL, L"NoLockScreen");
+    }
     Log(L"svc: lock screen %ls", on ? L"see-through (video behind sign-in)" : L"still picture");
 }
 
@@ -2201,6 +2263,7 @@ static void PrepareFromUser(HANDLE ut) {
     if (!GetTokenInformation(ut, TokenUser, tub, sizeof tub, &len) || !ConvertSidToStringSidW(((TOKEN_USER*)tub)->User.Sid, &sidStr)) return;
     std::wstring key = std::wstring(sidStr) + L"\\" + APP_KEY;
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserSid", REG_SZ, sidStr, DWORD((wcslen(sidStr) + 1) * 2));   // lock widgets read the user's Pulse values
+    MirrorUserSettings(sidStr);   // the boot sign-in screen can't read the user's own registry
     LocalFree(sidStr);
     DWORD enabled = RegDw(HKEY_USERS, key, L"LockEnabled", 1);
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", REG_DWORD, &enabled, 4);
@@ -2217,7 +2280,7 @@ static void PrepareFromUser(HANDLE ut) {
         std::wstring t = img + DEPTH_VER;
         RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"DepthTried", REG_SZ, t.c_str(), DWORD((t.size() + 1) * 2));
     }
-    DWORD pob = RegDw(HKEY_USERS, key, L"PauseOnBattery", 1), defDesk = RegDw(HKEY_USERS, key, L"LockDesktopDefault", 0);
+    DWORD pob = RegDw(HKEY_USERS, key, L"PauseOnBattery", 0), defDesk = RegDw(HKEY_USERS, key, L"LockDesktopDefault", 0);
     wchar_t prof[MAX_PATH]; DWORD pl = MAX_PATH; if (!GetUserProfileDirectoryW(ut, prof, &pl)) prof[0] = 0;
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Video", REG_SZ, video.c_str(), DWORD((video.size() + 1) * 2));
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Source", REG_SZ, src.c_str(), DWORD((src.size() + 1) * 2));   // for VideoWatch
@@ -2281,7 +2344,7 @@ static DWORD WINAPI LaunchOverlay(LPVOID p) {
     else if (user) StartKillLockApp(sess);      // locked with no standby overlay: cold start
     std::wstring frame = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockImage", L"-");
     std::wstring prof = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Profile");
-    bool pob = RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"PauseOnBattery", 1);
+    bool pob = RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"PauseOnBattery", 0);
     std::wstring desk = user && RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"LockDesktopDefault", 0) ? L"winsta0\\default" : L"winsta0\\winlogon";
 
     HANDLE self = nullptr, tok = nullptr;
@@ -2358,6 +2421,7 @@ static DWORD WINAPI VideoWatch(LPVOID) {
         RegCloseKey(k); CloseHandle(e);
         if (r == WAIT_OBJECT_0) return 0;
         if (r != WAIT_OBJECT_0 + 1) continue;
+        MirrorUserSettings(sid);   // a tray setting changed: keep the boot copy current
         std::wstring src = RegStr(HKEY_USERS, uk, L"LockVideo", RegStr(HKEY_USERS, uk, L"Video"));
         if (src.empty() || src == RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Source")) continue;
         DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
