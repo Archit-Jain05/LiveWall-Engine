@@ -82,11 +82,10 @@ static RECT PrimaryRect() {
     GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
     return mi.rcMonitor;
 }
+// Only the user's own "Pause on battery" choice counts: Windows Battery Saver is ignored (user's call).
 static bool OnBatteryOrSaver(bool pauseOnBattery) {
     SYSTEM_POWER_STATUS s;
-    if (!GetSystemPowerStatus(&s)) return false;
-    if (((BYTE*)&s)[3] == 1)   /* SystemStatusFlag (old headers call it Reserved1) */ return true;             // Battery saver on: always rest
-    return pauseOnBattery && s.ACLineStatus == 0;
+    return pauseOnBattery && GetSystemPowerStatus(&s) && s.ACLineStatus == 0;
 }
 
 // ---------- first frame -> JPEG: Windows shows this still instantly (boot, lock, desktop) and
@@ -550,7 +549,7 @@ static Player gDesk;
 static NOTIFYICONDATAW gNid{};
 static UINT WM_TASKBARCREATED;
 static bool gManualPause, gLocked, gDisplayOff, gCovered;
-enum { WM_TRAY = WM_APP + 1, T_CHECK = 1 };
+enum { WM_TRAY = WM_APP + 1, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4 };
 enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
 
 // The desktop counts as covered when none of a grid of points over the work area hits it.
@@ -571,9 +570,20 @@ static bool DesktopCovered() {
 static void Update() {
     bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
     bool play = !gManualPause && !gLocked && !gDisplayOff && !gCovered && !OnBatteryOrSaver(pob);
-    if (play != gDesk.wantPlay) Log(L"desktop %ls (covered=%d locked=%d displayOff=%d manual=%d)", play ? L"play" : L"pause", gCovered, gLocked, gDisplayOff, gManualPause);
+    if (play != gDesk.wantPlay) {
+        Log(L"desktop %ls (covered=%d locked=%d displayOff=%d manual=%d)", play ? L"play" : L"pause", gCovered, gLocked, gDisplayOff, gManualPause);
+        if (!play) SetTimer(gMsg, T_TRIM, 3000, nullptr);
+    }
     if (play) gDesk.Reload();
     gDesk.Set(play);
+}
+
+// Instant cover/uncover: re-check as soon as a window minimises, restores, changes foreground (Win+D too), ends a
+// move/resize or gets cloaked, plus once more after the animation. The 2 s poll stays as a backstop.
+static void CALLBACK WinEvt(HWINEVENTHOOK, DWORD ev, HWND hwnd, LONG obj, LONG, DWORD, DWORD) {
+    if ((ev == EVENT_OBJECT_CLOAKED || ev == EVENT_OBJECT_UNCLOAKED) && (obj != OBJID_WINDOW || !hwnd || GetAncestor(hwnd, GA_ROOT) != hwnd)) return;
+    SetTimer(gMsg, T_SOON, 30, nullptr);    // re-arming debounces bursts
+    SetTimer(gMsg, T_LATE, 350, nullptr);   // minimise/restore animations
 }
 
 // Put gHost behind the desktop icons. Two shell layouts exist:
@@ -724,9 +734,14 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_LBUTTONUP) ShowMenu(h);
         return 0;
     case WM_TIMER: {
+        if (w == T_TRIM) {   // paused: the video stays loaded (instant resume) but Windows may page its memory out
+            KillTimer(h, T_TRIM);
+            if (!gDesk.wantPlay) SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
+            return 0;
+        }
+        if (w == T_SOON || w == T_LATE) KillTimer(h, UINT_PTR(w));
         bool c = DesktopCovered();
         if (c != gCovered) { gCovered = c; Update(); }
-        if (!gDesk.wantPlay && gDesk.mp && gDesk.pausedAt && GetTickCount() - gDesk.pausedAt > 15000) gDesk.Unload();
         return 0; }
     case WM_WTSSESSION_CHANGE:
         if (w == WTS_SESSION_LOCK) gLocked = true;
@@ -772,6 +787,11 @@ static int RunDesktop(HINSTANCE hi) {
     Shell_NotifyIconW(NIM_ADD, &gNid);
 
     WTSRegisterSessionNotification(gMsg, NOTIFY_FOR_THIS_SESSION);
+    const DWORD hf = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEvt, 0, 0, hf);
+    SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, WinEvt, 0, 0, hf);
+    SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEvt, 0, 0, hf);
+    SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, WinEvt, 0, 0, hf);
     RegisterPowerSettingNotification(gMsg, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     RegisterPowerSettingNotification(gMsg, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
     RegisterPowerSettingNotification(gMsg, &GUID_POWER_SAVING_STATUS_, DEVICE_NOTIFY_WINDOW_HANDLE);
