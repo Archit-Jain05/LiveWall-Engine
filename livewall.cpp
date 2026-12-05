@@ -831,6 +831,10 @@ static void ShowMenu(HWND h) {
     AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)colors, L"Lock clock colour");
     HMENU widgets = CreatePopupMenu(); DWORD wm = RegDw(HKEY_CURRENT_USER, APP_KEY, L"Widgets", 0x3F);
     for (int i = 0; i < 6; i++) AppendMenuW(widgets, MF_STRING | (wm >> i & 1 ? MF_CHECKED : 0), C_WIDGET + i, kWidgets[i]);
+    bool wRight = RegDw(HKEY_CURRENT_USER, APP_KEY, L"WidgetsRight", 0);
+    AppendMenuW(widgets, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(widgets, MF_STRING | (wRight ? 0 : MF_CHECKED), C_WIDGET + 10, L"Left side");
+    AppendMenuW(widgets, MF_STRING | (wRight ? MF_CHECKED : 0), C_WIDGET + 11, L"Right side");
     AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)widgets, L"Lock screen widgets");
     AppendMenuW(m, MF_STRING, C_SERVICE, svc ? L"Remove lock screen service (admin)" : L"Install lock screen service (admin)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -873,6 +877,7 @@ static void ShowMenu(HWND h) {
             if (ChooseColorW(&c)) SetDw(L"ClockColor", c.rgbResult);
         }
         else if (cmd >= C_WIDGET && cmd < C_WIDGET + 6) SetDw(L"Widgets", wm ^ (1u << (cmd - C_WIDGET)));
+        else if (cmd == C_WIDGET + 10 || cmd == C_WIDGET + 11) SetDw(L"WidgetsRight", cmd == C_WIDGET + 11);
         break;
     }
 }
@@ -1171,6 +1176,11 @@ static DWORD WidgetMask() {
     std::wstring k = UserKey(L"Software\\LiveWall");
     return k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"Widgets", 0x3F) : RegDw(HKEY_USERS, k.c_str(), L"Widgets", 0x3F);
 }
+// Tray "Lock screen widgets > Right side": the widget column on the right edge instead of the left.
+static bool WidgetsRight() {
+    std::wstring k = UserKey(L"Software\\LiveWall");
+    return (k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"WidgetsRight", 0) : RegDw(HKEY_USERS, k.c_str(), L"WidgetsRight", 0)) != 0;
+}
 static std::wstring UserShortTime() {
     std::wstring k = UserKey(L"Control Panel\\International");
     return k.empty() ? RegStr(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortTime", L"HH:mm")
@@ -1412,13 +1422,14 @@ static void DrawOverlay(Dib& out) {
     SYSTEMTIME st; GetLocalTime(&st);
     if (const char* ft = getenv("LW_TIME")) { st.wHour = WORD(atoi(ft) / 100); st.wMinute = WORD(atoi(ft) % 100); }   // --render tests: HHMM
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
-    const DWORD wid = WidgetMask();
-    if (wid & 0x3F) {   // soft dark fade from the left edge so the widget column reads over bright neon (no card)
+    const DWORD wid = WidgetMask(); const bool right = WidgetsRight();
+    if (wid & 0x3F) {   // soft dark fade from the column's edge so the widgets read over bright neon (no card)
         const int sx = K(620);
         for (int x = 0; x < std::min(sx, W); x++) {
             const int flat = K(250);   // full strength under the column, then fading out
             double f = x < flat ? 1.0 : 1.0 - double(x - flat) / (sx - flat); int a = int(150 * pow(f, 1.3));
-            for (int y = 0; y < H; y++) Blend(out.px[size_t(y) * W + x], 0, 0, 0, a);
+            int px = right ? W - 1 - x : x;
+            for (int y = 0; y < H; y++) Blend(out.px[size_t(y) * W + px], 0, 0, 0, a);
         }
     }
 
@@ -1489,7 +1500,7 @@ static void DrawOverlay(Dib& out) {
         o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_LEFT | TA_BASELINE); SetTextCharacterExtra(m.dc, int(track * SS));
         SIZE sh{}, sm{}; GetTextExtentPoint32W(m.dc, hh, int(wcslen(hh)), &sh); GetTextExtentPoint32W(m.dc, mm, 2, &sm);
         float wh = sh.cx / float(SS) - track, wm = sm.cx / float(SS) - track;   // no tracking after the last digit
-        float x0 = LK.left ? float(K(300)) : (W - (wh + colonGap + wm)) / 2;
+        float x0 = LK.left ? float(K(right ? 110 : 300)) : (W - (wh + colonGap + wm)) / 2;   // left style: clear of the widgets
         clockX = int(x0);
         std::wstring digs = std::wstring(hh) + mm; const int nH = int(wcslen(hh));
         std::vector<int> gx;   // left edge of each digit (4x units): which digit a path point belongs to
@@ -1614,7 +1625,7 @@ static void DrawOverlay(Dib& out) {
         Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top) - K(22), TA_LEFT);
     }
     // ---------- left column: blocks the user can hide (tray); the ones below move up ----------
-    const int x0 = K(56), cw = K(168), xr = x0 + cw;
+    const int cw = K(168), x0 = right ? W - K(56) - cw : K(56), xr = x0 + cw;
     enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_N };
     const double blockTop[W_N + 1] = {90, 290, 470, 562, 660, 818, 990};   // layout units: where each block starts
     bool on[W_N]; double off[W_N]; double shift = 0;
