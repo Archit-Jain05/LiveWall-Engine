@@ -638,7 +638,8 @@ static D3DPlayer gDesk;   // D3D11: the old EVR player froze for seconds after i
 static NOTIFYICONDATAW gNid{};
 static UINT WM_TASKBARCREATED;
 static bool gManualPause, gLocked, gDisplayOff, gCovered;
-enum { WM_TRAY = WM_APP + 1, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4 };
+enum { WM_TRAY = WM_APP + 1, WM_APP_SETTINGS = WM_APP + 20, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4 };
+static std::wstring gLastVideo; static bool gLastWork;   // what the settings watch compares against
 enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_KEEP, C_WORK, C_DEPTH, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
 
 // The desktop counts as covered when none of a grid of points over the work area hits it.
@@ -798,91 +799,34 @@ static const ClockLook kLooks[] = {
     {L"Rounded",        100, FW_MEDIUM, 150, 112, 1.00, 0.000, 0.042, 0.035, 0.17,  true,  false, true,  2},
     {L"Compressed",     100, FW_BOLD,   560, 118, 1.65, 0.016, 0.003, 0.030, 0.00,  false, false, false, 3},
     {L"Classic (left)", 100, FW_NORMAL, 112, 410, 1.00, 0.000, 0.014, 0.030, 0.13,  true,  true,  false, 0},
-};enum { C_STYLE = 50, C_COLOR = 60, C_WIDGET = 70 };
-static const wchar_t* kWidgets[] = {L"Calendar", L"Weather", L"Claude usage", L"Now playing", L"Battery", L"Analog clock"};   // WidgetMask bits
-static COLORREF gCustomColors[16];   // the colour picker's custom swatches, this session
+};
 
+// LiveWall Settings (the WPF app in app\, next to this exe) holds every setting; the tray keeps quick actions.
+static void OpenSettings() {
+    std::wstring exe = ExePath(), app = exe.substr(0, exe.find_last_of(L'\\')) + L"\\app\\LiveWallSettings.exe";
+    if (GetFileAttributesW(app.c_str()) == INVALID_FILE_ATTRIBUTES) { Log(L"settings app missing: %ls", app.c_str()); return; }
+    ShellExecuteW(nullptr, nullptr, app.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+enum { C_OPEN = 100 };
 static void ShowMenu(HWND h) {
-    bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 0);
-    bool lockOn = RegDw(HKEY_CURRENT_USER, APP_KEY, L"LockEnabled", 1);
-    bool autostart = !RegStr(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall").empty();
-    bool svc = ServiceInstalled();
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, C_VIDEO, L"Choose desktop video\x2026");
-    AppendMenuW(m, MF_STRING, C_LOCKVIDEO, L"Choose lock screen video\x2026");
+    AppendMenuW(m, MF_STRING, C_OPEN, L"Open LiveWall");
+    SetMenuDefaultItem(m, C_OPEN, FALSE);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (gManualPause ? MF_CHECKED : 0), C_PAUSE, L"Pause");
-    AppendMenuW(m, MF_STRING | (pob ? MF_CHECKED : 0), C_BATTERY, L"Pause on battery");
-    bool keep = RegDw(HKEY_CURRENT_USER, APP_KEY, L"KeepPlaying", 0);
-    AppendMenuW(m, MF_STRING | (keep ? MF_CHECKED : 0), C_KEEP, L"Keep playing when covered");
     bool work = WorkMode();
     AppendMenuW(m, MF_STRING | (work ? MF_CHECKED : 0), C_WORK, L"Work mode (free memory)");
-    AppendMenuW(m, MF_STRING | (autostart ? MF_CHECKED : 0), C_AUTOSTART, L"Start with Windows");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, C_PREVIEW, L"Preview lock screen");
-    AppendMenuW(m, MF_STRING | (lockOn ? MF_CHECKED : 0) | (svc ? 0 : MF_GRAYED), C_LOCKON, L"Live lock screen");
-    bool depth = RegDw(HKEY_CURRENT_USER, APP_KEY, L"DepthEffect", 1);
-    AppendMenuW(m, MF_STRING | (depth ? MF_CHECKED : 0) | (svc ? 0 : MF_GRAYED), C_DEPTH, L"Depth effect (clock behind scenery)");
-    HMENU styles = CreatePopupMenu(); DWORD cs = RegDw(HKEY_CURRENT_USER, APP_KEY, L"ClockStyle", 0);
-    for (int i = 0; i < 4; i++) AppendMenuW(styles, MF_STRING | (DWORD(i) == cs ? MF_CHECKED : 0), C_STYLE + i, kLooks[i].name);
-    AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)styles, L"Lock clock style");
-    HMENU colors = CreatePopupMenu(); DWORD cc = RegDw(HKEY_CURRENT_USER, APP_KEY, L"ClockColor", CLR_INVALID);
-    AppendMenuW(colors, MF_STRING | (cc == CLR_INVALID ? MF_CHECKED : 0), C_COLOR, L"Match wallpaper");
-    AppendMenuW(colors, MF_STRING | (cc == RGB(255, 255, 255) ? MF_CHECKED : 0), C_COLOR + 1, L"White");
-    AppendMenuW(colors, MF_STRING | (cc == RGB(0, 0, 0) ? MF_CHECKED : 0), C_COLOR + 2, L"Black");
-    bool custom = cc != CLR_INVALID && cc != RGB(255, 255, 255) && cc != RGB(0, 0, 0);
-    AppendMenuW(colors, MF_STRING | (custom ? MF_CHECKED : 0), C_COLOR + 3, L"Custom colour\x2026");
-    AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)colors, L"Lock clock colour");
-    HMENU widgets = CreatePopupMenu(); DWORD wm = RegDw(HKEY_CURRENT_USER, APP_KEY, L"Widgets", 0x3F);
-    for (int i = 0; i < 6; i++) AppendMenuW(widgets, MF_STRING | (wm >> i & 1 ? MF_CHECKED : 0), C_WIDGET + i, kWidgets[i]);
-    bool wRight = RegDw(HKEY_CURRENT_USER, APP_KEY, L"WidgetsRight", 0);
-    AppendMenuW(widgets, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(widgets, MF_STRING | (wRight ? 0 : MF_CHECKED), C_WIDGET + 10, L"Left side");
-    AppendMenuW(widgets, MF_STRING | (wRight ? MF_CHECKED : 0), C_WIDGET + 11, L"Right side");
-    AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)widgets, L"Lock screen widgets");
-    AppendMenuW(m, MF_STRING, C_SERVICE, svc ? L"Remove lock screen service (admin)" : L"Install lock screen service (admin)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, C_EXIT, L"Exit");
     POINT p; GetCursorPos(&p);
     SetForegroundWindow(h);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
     DestroyMenu(m);
-    std::wstring exe = ExePath();
     switch (cmd) {
-    case C_VIDEO: { auto v = PickVideo(h, L"Desktop wallpaper video"); if (!v.empty()) { SetStr(L"Video", v); StartDesktop(); } break; }
-    case C_LOCKVIDEO: { auto v = PickVideo(h, L"Lock screen video"); if (!v.empty()) SetStr(L"LockVideo", v); break; }
+    case C_OPEN: OpenSettings(); break;
     case C_PAUSE: gManualPause = !gManualPause; Update(); break;
-    case C_BATTERY: SetDw(L"PauseOnBattery", !pob); Update(); break;
-    case C_KEEP: SetDw(L"KeepPlaying", !keep); Update(); break;
-    case C_WORK: SetDw(L"WorkMode", !work); if (work) StartDesktop(); else StopDesktop(); break;   // the lock screen follows by itself
-    case C_AUTOSTART:
-        if (autostart) RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall");
-        else { std::wstring q = L"\"" + exe + L"\""; RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LiveWall", REG_SZ, q.c_str(), DWORD((q.size() + 1) * 2)); }
-        break;
-    case C_PREVIEW: {
-        std::wstring v = RegStr(HKEY_CURRENT_USER, APP_KEY, L"LockVideo", RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video"));
-        wchar_t prof[MAX_PATH]; ExpandEnvironmentStringsW(L"%USERPROFILE%", prof, MAX_PATH);
-        std::wstring args = L"--lockscreen \"" + v + L"\" 0 \"" + prof + L"\" - --preview";
-        ShellExecuteW(nullptr, nullptr, exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
-        break; }
-    case C_LOCKON: SetDw(L"LockEnabled", !lockOn); break;
-    case C_DEPTH: SetDw(L"DepthEffect", !depth); break;   // the lock screen reads it on its next redraw
-    case C_SERVICE: ShellExecuteW(nullptr, L"runas", exe.c_str(), svc ? L"--uninstall" : L"--install", nullptr, SW_HIDE); break;
+    case C_WORK: SetDw(L"WorkMode", !work); break;   // applied by the settings watch, like a change from the app
     case C_EXIT: DestroyWindow(h); break;
-    default:   // the lock screen redraws at once for all of these
-        if (cmd >= C_STYLE && cmd < C_STYLE + 4) SetDw(L"ClockStyle", cmd - C_STYLE);
-        else if (cmd == C_COLOR) RegDeleteKeyValueW(HKEY_CURRENT_USER, APP_KEY, L"ClockColor");
-        else if (cmd == C_COLOR + 1) SetDw(L"ClockColor", RGB(255, 255, 255));
-        else if (cmd == C_COLOR + 2) SetDw(L"ClockColor", RGB(0, 0, 0));
-        else if (cmd == C_COLOR + 3) {
-            DWORD cur = RegDw(HKEY_CURRENT_USER, APP_KEY, L"ClockColor", RGB(255, 255, 255));
-            CHOOSECOLORW c{sizeof c}; c.hwndOwner = h; c.rgbResult = cur == CLR_INVALID ? RGB(255, 255, 255) : cur;
-            c.lpCustColors = gCustomColors; c.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-            if (ChooseColorW(&c)) SetDw(L"ClockColor", c.rgbResult);
-        }
-        else if (cmd >= C_WIDGET && cmd < C_WIDGET + 6) SetDw(L"Widgets", wm ^ (1u << (cmd - C_WIDGET)));
-        else if (cmd == C_WIDGET + 10 || cmd == C_WIDGET + 11) SetDw(L"WidgetsRight", cmd == C_WIDGET + 11);
-        break;
     }
 }
 
@@ -894,7 +838,8 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     switch (m) {
     case WM_TRAY:
-        if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_LBUTTONUP) ShowMenu(h);
+        if (LOWORD(l) == WM_LBUTTONUP) OpenSettings();
+        else if (LOWORD(l) == WM_RBUTTONUP) ShowMenu(h);
         return 0;
     case WM_TIMER: {
         if (w == T_TRIM) {   // paused: the video stays loaded (instant resume) but Windows may page its memory out
@@ -908,6 +853,12 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         bool c = DesktopCovered();
         if (c != gCovered) { gCovered = c; Update(); }
         return 0; }
+    case WM_APP_SETTINGS: {   // LiveWall Settings (or the tray) changed HKCU\Software\LiveWall: apply it now
+        std::wstring v = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video"); bool wk = WorkMode();
+        if (wk != gLastWork) { if (wk) StopDesktop(); else StartDesktop(); }
+        else if (v != gLastVideo && !wk) StartDesktop();
+        gLastVideo = v; gLastWork = wk;
+        Update(); return 0; }
     case WM_WTSSESSION_CHANGE:
         if (w == WTS_SESSION_LOCK) gLocked = true;
         if (w == WTS_SESSION_UNLOCK) gLocked = false;
@@ -970,6 +921,18 @@ static int RunDesktop(HINSTANCE hi) {
         if (!v.empty()) SetStr(L"Video", v);
     }
     StartDesktop();
+    gLastVideo = RegStr(HKEY_CURRENT_USER, APP_KEY, L"Video"); gLastWork = WorkMode();
+    // LiveWall Settings finds this exe here (lock screen preview, service install), and its changes reach us at once
+    RegSetKeyValueW(HKEY_CURRENT_USER, APP_KEY, L"ExePath", REG_SZ, exe.c_str(), DWORD((exe.size() + 1) * 2));
+    CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, APP_KEY, 0, KEY_NOTIFY, &k) != ERROR_SUCCESS) return 0;
+        HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        while (RegNotifyChangeKeyValue(k, FALSE, REG_NOTIFY_CHANGE_LAST_SET, e, TRUE) == ERROR_SUCCESS) {
+            WaitForSingleObject(e, INFINITE);
+            Sleep(150);   // a save writes several values: handle them together
+            PostMessageW(gMsg, WM_APP_SETTINGS, 0, 0);
+        }
+        return 0; }, nullptr, 0, nullptr));
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
@@ -1023,7 +986,8 @@ struct Lock {
     DWORD inputAt = 0, startTick = 0, fadeAt = 0;
     std::vector<uint8_t> depth;   // building mask at screen size (255 = in front of the clock); empty = no depth effect
     int todayX = 0, todayY = 0;   // calendar: centre of today's circle (set while laying out the text)
-    COLORREF tint = RGB(60, 80, 120); double tintL = 0.3;   // the wallpaper's colour behind the clock (SceneTint)
+    COLORREF tint = RGB(60, 80, 120); double tintL = 0.3;
+    std::wstring profile;   // the user's profile folder (image widget: AppData\Local\LiveWall\widget-image.png)   // the wallpaper's colour behind the clock (SceneTint)
     std::wstring faceBold = L"Segoe UI Variable Display", faceText = L"Segoe UI Variable Text", faceSemi = L"Segoe UI Variable Display Semib";
     int fwBold = FW_SEMIBOLD, fwSemi = FW_NORMAL;
 } gL;
@@ -1153,6 +1117,12 @@ static DWORD UserSetting(const wchar_t* name, DWORD def) {
     if (UserHiveLoaded(sid)) return RegDw(HKEY_USERS, sid + L"\\Software\\LiveWall", name, def);
     return RegDw(HKEY_LOCAL_MACHINE, USER_COPY, name, def);
 }
+static std::wstring UserStr(const wchar_t* name, const wchar_t* def) {
+    std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"UserSid");
+    if (sid.empty()) return RegStr(HKEY_CURRENT_USER, L"Software\\LiveWall", name, def);
+    if (UserHiveLoaded(sid)) return RegStr(HKEY_USERS, sid + L"\\Software\\LiveWall", name, def);
+    return RegStr(HKEY_LOCAL_MACHINE, USER_COPY, name, def);
+}
 static void MirrorUserSettings(const std::wstring& sid) {
     if (sid.empty() || !UserHiveLoaded(sid)) return;
     static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode"};
@@ -1162,6 +1132,11 @@ static void MirrorUserSettings(const std::wstring& sid) {
         if (RegGetValueW(HKEY_USERS, uk.c_str(), n, RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS)
             RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_DWORD, &v, sizeof v);
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);   // not set: the default applies
+    }
+    for (auto n : {L"WidgetOrder", L"GitHubUser"}) {
+        std::wstring v = RegStr(HKEY_USERS, uk, n);
+        if (!v.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2));
+        else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);
     }
     std::wstring t = RegStr(HKEY_USERS, sid + L"\\Control Panel\\International", L"sShortTime");
     if (!t.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, L"sShortTime", REG_SZ, t.c_str(), DWORD((t.size() + 1) * 2));
@@ -1185,7 +1160,7 @@ static int ClockStyle() {
 }
 // Tray "Lock clock colour": CLR_INVALID = match the wallpaper (tint), else a colour the user picked.
 static COLORREF ClockColorSetting() { return UserSetting(L"ClockColor", CLR_INVALID); }
-// Tray "Lock screen widgets": one bit each, in column order (see kWidgets).
+// Lock screen widgets before the ordered list (WidgetOrder): one bit each, calendar, weather, ai, music, battery, analog.
 static DWORD WidgetMask() { return UserSetting(L"Widgets", 0x3F); }
 // Tray "Lock screen widgets > Right side": the widget column on the right edge instead of the left.
 static bool WidgetsRight() { return UserSetting(L"WidgetsRight", 0) != 0; }
@@ -1316,6 +1291,62 @@ static bool WeatherFetch() {
     else RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherAt", REG_SZ, at.c_str(), DWORD((at.size() + 1) * 2));
     return true;
 }
+// ---------- GitHub: the last 13 weeks of public contributions (the profile's calendar page, as the Pulse card), 1 h ----------
+static std::wstring gGitHubLocal;
+struct GitHubInfo { bool ok = false; std::wstring levels; int sum = 0, best = 0, year = 0; };
+static bool GitHubStale() {
+    std::wstring at = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHubAt");
+    return gGitHubLocal.empty() && (at.empty() || time(nullptr) - _wtoi64(at.c_str()) > 3600);
+}
+static bool GitHubFetch() {
+    std::wstring user = UserStr(L"GitHubUser", L"");
+    for (wchar_t c : user) if (!iswalnum(c) && c != L'-') return false;   // a GitHub login, nothing else goes into the URL
+    if (user.empty()) return false;
+    std::string h = HttpGet(L"github.com", L"/users/" + user + L"/contributions");
+    // days: <td ... data-date="2026-12-05" id="contribution-day-component-ROW-COL" data-level="0..4">, counts in
+    // <tool-tip for="contribution-day-component-ROW-COL">N contributions on ...</tool-tip>
+    auto attr = [](const std::string& tag, const char* name) {
+        size_t p = tag.find(std::string(name) + "=\""); if (p == std::string::npos) return std::string();
+        p += strlen(name) + 2; return tag.substr(p, tag.find('"', p) - p);
+    };
+    std::map<std::string, int> count;
+    for (size_t p = 0; (p = h.find("<tool-tip", p)) != std::string::npos; p++) {
+        size_t e = h.find('>', p), c = h.find("</tool-tip>", e); if (e == std::string::npos || c == std::string::npos) break;
+        std::string forId = attr(h.substr(p, e - p), "for"), text = h.substr(e + 1, c - e - 1);
+        count[forId] = isdigit((unsigned char)text[0]) ? atoi(text.c_str()) : 0;
+    }
+    struct Day { int r, c, lv; std::string id; }; std::vector<Day> days; int maxC = -1;
+    for (size_t p = 0; (p = h.find("<td", p)) != std::string::npos; p++) {
+        size_t e = h.find('>', p); if (e == std::string::npos) break;
+        std::string tag = h.substr(p, e - p), id = attr(tag, "id"), lv = attr(tag, "data-level");
+        int r, c; if (lv.empty() || sscanf(id.c_str(), "contribution-day-component-%d-%d", &r, &c) != 2) continue;
+        days.push_back({r, c, atoi(lv.c_str()), id}); maxC = std::max(maxC, c);
+    }
+    if (days.empty()) { Log(L"github: no calendar for %ls (%u bytes)", user.c_str(), (unsigned)h.size()); return false; }
+    std::wstring levels(7 * 13, L' '); int sum = 0, best = 0;
+    for (auto& d : days) {
+        int col = d.c - (maxC - 12); if (col < 0 || d.r < 0 || d.r > 6) continue;
+        levels[d.r * 13 + col] = wchar_t(L'0' + std::clamp(d.lv, 0, 4));
+        int n = count.count(d.id) ? count[d.id] : 0; sum += n; best = std::max(best, n);
+    }
+    int year = 0; size_t y = h.find("in the last year");
+    if (y != std::string::npos) { size_t q = h.rfind("contribution", y); size_t s0 = h.find_last_of("0123456789", q);
+        if (s0 != std::string::npos) { size_t s1 = s0; while (s1 > 0 && (isdigit((unsigned char)h[s1 - 1]) || h[s1 - 1] == ',')) s1--;
+            std::string num; for (size_t i = s1; i <= s0; i++) if (h[i] != ',') num += h[i]; year = atoi(num.c_str()); } }
+    std::wstring v = levels + L"|" + std::to_wstring(sum) + L"|" + std::to_wstring(best) + L"|" + std::to_wstring(year);
+    std::wstring at = std::to_wstring(time(nullptr));
+    if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHub", REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2)) != ERROR_SUCCESS) gGitHubLocal = v;
+    else RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHubAt", REG_SZ, at.c_str(), DWORD((at.size() + 1) * 2));
+    return true;
+}
+static GitHubInfo GitHubData() {
+    GitHubInfo g; std::wstring v = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"GitHub"); if (v.empty()) v = gGitHubLocal;
+    if (v.size() < 7 * 13 + 1 || UserStr(L"GitHubUser", L"").empty()) return g;
+    g.levels = v.substr(0, 7 * 13);
+    swscanf(v.c_str() + 7 * 13, L"|%d|%d|%d", &g.sum, &g.best, &g.year);
+    g.ok = true; return g;
+}
+
 static const wchar_t* WeatherGlyph(int code) {   // WMO code -> Segoe UI Symbol
     if (code == 0) return L"\x2600";                          // sun
     if (code <= 2) return L"\x26C5";                          // sun behind cloud
@@ -1431,17 +1462,59 @@ static void DrawOverlay(Dib& out) {
     SYSTEMTIME st; GetLocalTime(&st);
     if (const char* ft = getenv("LW_TIME")) { st.wHour = WORD(atoi(ft) / 100); st.wMinute = WORD(atoi(ft) % 100); }   // --render tests: HHMM
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
-    const DWORD wid = WidgetMask(); const bool right = WidgetsRight();
-    if (wid & 0x3F) {   // soft dark fade from the column's edge so the widgets read over bright neon (no card)
-        const int sx = K(620);
+    // ---------- widget layout: the user's widgets in the user's order (LiveWall Settings). A column that runs out of
+    // height continues in a second one beside it. Layout units (a 1080-tall screen). ----------
+    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_GITHUB, W_IMAGE, W_COUNT };
+    static const wchar_t* wNames[W_COUNT] = {L"calendar", L"weather", L"ai", L"music", L"battery", L"analog", L"github", L"image"};
+    std::vector<int> order;   // shown widgets, first to last
+    {
+        std::wstring spec = UserStr(L"WidgetOrder", L"");   // "github:1,calendar:0,...": every widget in order, 1 = shown
+        if (spec.empty()) { DWORD mask = WidgetMask(); for (int b = 0; b < 6; b++) if (mask >> b & 1) order.push_back(b); }   // tray-era bits
+        for (size_t p = 0; p < spec.size();) {
+            size_t e = spec.find(L',', p); if (e == std::wstring::npos) e = spec.size();
+            std::wstring it = spec.substr(p, e - p); p = e + 1;
+            size_t c = it.find(L':'); std::wstring id = it.substr(0, c);
+            if (c != std::wstring::npos && it.substr(c + 1) == L"0") continue;
+            for (int b = 0; b < W_COUNT; b++) if (id == wNames[b]) order.push_back(b);
+        }
+    }
+    const GitHubInfo gh = GitHubData();
+    const std::wstring imgPath = gL.profile.empty() ? L"" : gL.profile + L"\\AppData\\Local\\LiveWall\\widget-image.png";
+    const bool imgOk = !imgPath.empty() && GetFileAttributesW(imgPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool right = WidgetsRight();
+    const double colW = 168, colGap = 36, margin = 56, top0 = 90, bottom = 1040, gapY = 26;
+    auto heightOf = [&](int b) -> double {
+        switch (b) {
+        case W_CAL: return 172;
+        case W_WX: return 156;
+        case W_AI: return in.ai.empty() ? 0 : 18 + 19.0 * (in.ai.size() - 1);
+        case W_MUSIC: return 54;
+        case W_BATT: return in.dev.empty() ? 0 : 62 + 80.0 * ((in.dev.size() - 1) / 2);
+        case W_ANALOG: return 156;
+        case W_GITHUB: return gh.ok ? 112 : 0;
+        case W_IMAGE: return imgOk ? colW : 0;
+        }
+        return 0;
+    };
+    struct Placed { int id; double x, y; };
+    std::vector<Placed> lay; int cols = 0;
+    {
+        double y = top0; int col = 0;
+        for (int b : order) {
+            double hgt = heightOf(b); if (hgt <= 0) continue;
+            if (y + hgt > bottom && y > top0) { col++; y = top0; }
+            double x = right ? W / k - margin - colW - col * (colW + colGap) : margin + col * (colW + colGap);
+            lay.push_back({b, x, y}); y += hgt + gapY; cols = col + 1;
+        }
+    }
+    if (!lay.empty()) {   // soft dark fade from the widgets' edge so they read over bright neon (no card)
+        const int sx = K(620 + (cols - 1) * (colW + colGap)), flat = K(250 + (cols - 1) * (colW + colGap));
         for (int x = 0; x < std::min(sx, W); x++) {
-            const int flat = K(250);   // full strength under the column, then fading out
             double f = x < flat ? 1.0 : 1.0 - double(x - flat) / (sx - flat); int a = int(150 * pow(f, 1.3));
             int px = right ? W - 1 - x : x;
             for (int y = 0; y < H; y++) Blend(out.px[size_t(y) * W + px], 0, 0, 0, a);
         }
     }
-
     std::vector<HFONT> fonts;
     auto F = [&](double px, int weight, const wchar_t* face = nullptr) {
         HFONT f = MakeFont(face ? face : gL.faceText.c_str(), std::max(1, K(px)), weight); fonts.push_back(f); return f; };
@@ -1509,7 +1582,7 @@ static void DrawOverlay(Dib& out) {
         o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_LEFT | TA_BASELINE); SetTextCharacterExtra(m.dc, int(track * SS));
         SIZE sh{}, sm{}; GetTextExtentPoint32W(m.dc, hh, int(wcslen(hh)), &sh); GetTextExtentPoint32W(m.dc, mm, 2, &sm);
         float wh = sh.cx / float(SS) - track, wm = sm.cx / float(SS) - track;   // no tracking after the last digit
-        float x0 = LK.left ? float(K(right ? 110 : 300)) : (W - (wh + colonGap + wm)) / 2;   // left style: clear of the widgets
+        float x0 = LK.left ? float(K(right || !cols ? 110 : margin + cols * (colW + colGap) - colGap + 76)) : (W - (wh + colonGap + wm)) / 2;   // left style: clear of the widgets
         clockX = int(x0);
         std::wstring digs = std::wstring(hh) + mm; const int nH = int(wcslen(hh));
         std::vector<int> gx;   // left edge of each digit (4x units): which digit a path point belongs to
@@ -1633,140 +1706,183 @@ static void DrawOverlay(Dib& out) {
         wchar_t dl[64]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd d MMMM", dl, 64, nullptr); _wcsupr(dl);
         Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top + LK.cap + 34), TA_LEFT);   // under the digits
     }
-    // ---------- left column: blocks the user can hide (tray); the ones below move up ----------
-    const int cw = K(168), x0 = right ? W - K(56) - cw : K(56), xr = x0 + cw;
-    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_N };
-    const double blockTop[W_N + 1] = {90, 290, 470, 562, 660, 818, 990};   // layout units: where each block starts
-    bool on[W_N]; double off[W_N]; double shift = 0;
-    for (int b = 0; b < W_N; b++) { on[b] = wid >> b & 1; off[b] = shift; if (!on[b]) shift += blockTop[b + 1] - blockTop[b]; }
-    auto KY = [&](int b, double v) { return K(v - off[b]); };
-    // calendar
-    if (on[W_CAL]) {
-        HFONT fLbl = F(11.5, FW_BOLD), fWk = F(10, FW_BOLD), fNum = F(11.5, FW_MEDIUM), fNumB = F(11.5, FW_BOLD);
-        wchar_t mon[32]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM", mon, 32, nullptr); _wcsupr(mon);
-        Tx(fLbl, mon, x0 + K(3), K(104), TA_LEFT);
-        DWORD fdw = 6; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&fdw, 2);
-        int first = (fdw + 1) % 7;   // LOCALE: 0=Mon..6=Sun -> 0=Sun..6=Sat
-        SYSTEMTIME d1 = st; d1.wDay = 1; FILETIME ft; SystemTimeToFileTime(&d1, &ft); FileTimeToSystemTime(&ft, &d1);
-        int startCol = (d1.wDayOfWeek - first + 7) % 7;
-        static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-        int days = mdays[st.wMonth - 1] + (st.wMonth == 2 && (st.wYear % 4 == 0 && (st.wYear % 100 || st.wYear % 400 == 0)));
-        double colW = cw / 7.0;
-        for (int i = 0; i < 7; i++) {
-            int dow = (first + i) % 7;
-            wchar_t nm[16]; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTESTDAYNAME1 + (dow + 6) % 7, nm, 16); nm[1] = 0;
-            Tx(fWk, nm, x0 + int(colW * (i + 0.5)), K(126), TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
-        }
-        for (int d = 1; d <= days; d++) {
-            int idx = startCol + d - 1, col = idx % 7, row = idx / 7, dow = (first + col) % 7;
-            wchar_t n[4]; swprintf(n, 4, L"%d", d);
-            int cx = x0 + int(colW * (col + 0.5)), by = K(150 + row * 22);
-            if (d == st.wDay) Tx(fNumB, n, cx, by, TA_CENTER, 2);
-            else Tx(fNum, n, cx, by, TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
-        }
-        int idx = startCol + st.wDay - 1;
-        gL.todayX = x0 + int(colW * (idx % 7 + 0.5)); gL.todayY = K(150 + idx / 7 * 22) - K(3.8);
-    }
-    // weather
+    // ---------- widgets, each at its place in the layout (bx, by: its top-left corner, layout units) ----------
     HFONT fSm = F(12, FW_MEDIUM), fSmB = F(12, FW_BOLD), fWx = F(16, FW_NORMAL, L"Segoe UI Symbol"), fWxS = F(13.5, FW_NORMAL, L"Segoe UI Symbol");
-    if (!on[W_WX]) {}
-    else if (in.wx) {
-        Tx(F(35, FW_NORMAL), std::to_wstring(in.temp) + L"\x00B0", x0, KY(W_WX, 331), TA_LEFT);
-        Tx(fWx, WeatherGlyph(in.code), xr, KY(W_WX, 306), TA_RIGHT);
-        Tx(fSm, L"\x2191" + std::to_wstring(in.hi) + L"\x00B0", xr, KY(W_WX, 322), TA_RIGHT);
-        Tx(fSm, L"\x2193" + std::to_wstring(in.lo) + L"\x00B0", xr, KY(W_WX, 337), TA_RIGHT);
-        for (int i = 0; i < 4; i++) {
-            SYSTEMTIME dd = st; FILETIME ft; SystemTimeToFileTime(&dd, &ft);
-            ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}}; u.QuadPart += ULONGLONG(i + 1) * 864000000000ULL;
-            ft = {u.LowPart, u.HighPart}; FileTimeToSystemTime(&ft, &dd);
-            wchar_t dn[16]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &dd, L"ddd", dn, 16, nullptr);
-            int by = KY(W_WX, 368 + i * 25);
-            Tx(fSm, dn, x0, by, TA_LEFT);
-            Tx(fWxS, WeatherGlyph(in.dCode[i]), x0 + K(46), by, TA_LEFT);
-            Tx(fSm, std::to_wstring(in.dLo[i]), xr - K(33), by, TA_RIGHT, 1);
-            Tx(fSmB, std::to_wstring(in.dHi[i]) + L"\x00B0", xr, by, TA_RIGHT);
+    HFONT fIco = F(16, FW_NORMAL, L"Segoe Fluent Icons"), fAn = F(13, FW_MEDIUM);
+    const int rr = K(28), ar = K(77); const float sw = float(4.5 * k);
+    struct Ring { int cx, cy; size_t dev; }; std::vector<Ring> rings;           // battery
+    struct Tri { float x, y; bool up; }; std::vector<Tri> tris;                // AI pace
+    std::vector<RectF> ghCells[5];                                             // GitHub, by level
+    bool cal = false, music = false, analog = false, img = false;
+    int tcx = 0, tcy = 0, acx = 0, acy = 0; RectF imgRect;
+    for (auto& pl : lay) {
+        const double bx = pl.x, by = pl.y;
+        auto Y = [&](double v) { return K(by + v); };
+        const int x0 = K(bx), xr = K(bx + colW), cw = xr - x0;
+        switch (pl.id) {
+        case W_CAL: {
+            cal = true;
+            HFONT fLbl = F(11.5, FW_BOLD), fWk = F(10, FW_BOLD), fNum = F(11.5, FW_MEDIUM), fNumB = F(11.5, FW_BOLD);
+            wchar_t mon[32]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM", mon, 32, nullptr); _wcsupr(mon);
+            Tx(fLbl, mon, x0 + K(3), Y(14), TA_LEFT);
+            DWORD fdw = 6; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&fdw, 2);
+            int first = (fdw + 1) % 7;   // LOCALE: 0=Mon..6=Sun -> 0=Sun..6=Sat
+            SYSTEMTIME d1 = st; d1.wDay = 1; FILETIME ft; SystemTimeToFileTime(&d1, &ft); FileTimeToSystemTime(&ft, &d1);
+            int startCol = (d1.wDayOfWeek - first + 7) % 7;
+            static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+            int days = mdays[st.wMonth - 1] + (st.wMonth == 2 && (st.wYear % 4 == 0 && (st.wYear % 100 || st.wYear % 400 == 0)));
+            double colWd = cw / 7.0;
+            for (int i = 0; i < 7; i++) {
+                int dow = (first + i) % 7;
+                wchar_t nm[16]; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTESTDAYNAME1 + (dow + 6) % 7, nm, 16); nm[1] = 0;
+                Tx(fWk, nm, x0 + int(colWd * (i + 0.5)), Y(36), TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
+            }
+            for (int d = 1; d <= days; d++) {
+                int idx = startCol + d - 1, col = idx % 7, row = idx / 7, dow = (first + col) % 7;
+                wchar_t n[4]; swprintf(n, 4, L"%d", d);
+                int cx = x0 + int(colWd * (col + 0.5)), byy = Y(60 + row * 22);
+                if (d == st.wDay) Tx(fNumB, n, cx, byy, TA_CENTER, 2);
+                else Tx(fNum, n, cx, byy, TA_CENTER, dow == 0 || dow == 6 ? 1 : 0);
+            }
+            int idx = startCol + st.wDay - 1;
+            gL.todayX = x0 + int(colWd * (idx % 7 + 0.5)); gL.todayY = Y(60 + idx / 7 * 22) - K(3.8);
+            break; }
+        case W_WX:
+            if (in.wx) {
+                Tx(F(35, FW_NORMAL), std::to_wstring(in.temp) + L"\x00B0", x0, Y(41), TA_LEFT);
+                Tx(fWx, WeatherGlyph(in.code), xr, Y(16), TA_RIGHT);
+                Tx(fSm, L"\x2191" + std::to_wstring(in.hi) + L"\x00B0", xr, Y(32), TA_RIGHT);
+                Tx(fSm, L"\x2193" + std::to_wstring(in.lo) + L"\x00B0", xr, Y(47), TA_RIGHT);
+                for (int i = 0; i < 4; i++) {
+                    SYSTEMTIME dd = st; FILETIME ft; SystemTimeToFileTime(&dd, &ft);
+                    ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}}; u.QuadPart += ULONGLONG(i + 1) * 864000000000ULL;
+                    ft = {u.LowPart, u.HighPart}; FileTimeToSystemTime(&ft, &dd);
+                    wchar_t dn[16]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &dd, L"ddd", dn, 16, nullptr);
+                    int byy = Y(78 + i * 25);
+                    Tx(fSm, dn, x0, byy, TA_LEFT);
+                    Tx(fWxS, WeatherGlyph(in.dCode[i]), x0 + K(46), byy, TA_LEFT);
+                    Tx(fSm, std::to_wstring(in.dLo[i]), xr - K(33), byy, TA_RIGHT, 1);
+                    Tx(fSmB, std::to_wstring(in.dHi[i]) + L"\x00B0", xr, byy, TA_RIGHT);
+                }
+            } else Tx(fSm, L"Weather unavailable", x0, Y(41), TA_LEFT, 1);
+            break;
+        case W_AI:   // weekly %, a triangle when the pace is known (up = using it faster than the week allows)
+            for (size_t i = 0; i < in.ai.size(); i++) {
+                int byy = Y(14 + i * 19);
+                Tx(fSm, in.ai[i].name, x0 + K(11), byy, TA_LEFT);
+                Tx(fSm, std::to_wstring(in.ai[i].pct) + L"%", xr, byy, TA_RIGHT);
+                if (in.ai[i].trend) tris.push_back({float(x0 + K(1)), float(byy - K(4)), in.ai[i].trend > 0});
+            }
+            break;
+        case W_MUSIC: {
+            music = true; tcx = x0 + K(22); tcy = Y(28);
+            Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE8D6", tcx, tcy, BOX, 2);
+            int tx = x0 + K(54);
+            if (!in.song.empty()) {
+                Tx(fSm, Fit(fSm, in.song, xr - tx), tx, Y(24), TA_LEFT);
+                HFONT fA = F(11, FW_NORMAL); Tx(fA, Fit(fA, in.artist, xr - tx), tx, Y(40), TA_LEFT, 1);
+            } else { Tx(fSm, L"Not  playing", tx, Y(24), TA_LEFT, 1); Tx(F(11, FW_NORMAL), L"Spotify", tx, Y(40), TA_LEFT, 1); }
+            break; }
+        case W_BATT:   // rings, two to a row
+            for (size_t i = 0; i < in.dev.size(); i++) {
+                Ring r{x0 + K(i % 2 ? 122 : 42), Y(33 + 80.0 * (i / 2)), i}; rings.push_back(r);
+                Tx(fIco, std::wstring(1, in.dev[i].glyph), r.cx, r.cy, BOX);
+            }
+            break;
+        case W_ANALOG:
+            analog = true; acx = x0 + K(84); acy = Y(80);
+            for (int n = 1; n <= 12; n++) {
+                double ang = (n * 30 - 90) * 3.14159265 / 180;
+                Tx(fAn, std::to_wstring(n), acx + int(cos(ang) * ar * 0.76), acy + int(sin(ang) * ar * 0.76), BOX);
+            }
+            break;
+        case W_GITHUB: {   // 13 weeks x 7 days, GitHub's greens; the quarter's total
+            Tx(fSmB, L"GitHub", x0, Y(11), TA_LEFT);
+            Tx(fSm, std::to_wstring(gh.sum) + L" in 13 weeks", xr, Y(11), TA_RIGHT, 1);
+            const float pitch = cw / 13.0f, cell = pitch - float(2.6 * k), gy = float(Y(22));
+            for (int r = 0; r < 7; r++) for (int c = 0; c < 13; c++) {
+                wchar_t lv = gh.levels[r * 13 + c]; if (lv < L'0' || lv > L'4') continue;
+                ghCells[lv - L'0'].push_back(RectF(x0 + c * pitch, gy + r * pitch, cell, cell));
+            }
+            break; }
+        case W_IMAGE: img = true; imgRect = RectF(float(x0), float(Y(0)), float(cw), float(cw)); break;
         }
-    } else Tx(fSm, L"Weather unavailable", x0, KY(W_WX, 331), TA_LEFT, 1);
-    // AI limits: weekly %, a triangle when the pace is known (up = using it faster than the week allows)
-    for (size_t i = 0; on[W_AI] && i < in.ai.size(); i++) {
-        int by = KY(W_AI, 484 + i * 19);
-        Tx(fSm, in.ai[i].name, x0 + K(11), by, TA_LEFT);
-        Tx(fSm, std::to_wstring(in.ai[i].pct) + L"%", xr, by, TA_RIGHT);
     }
-    // now playing
-    const int tcx = x0 + K(22), tcy = KY(W_MUSIC, 590);
-    if (on[W_MUSIC]) {
-        Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE8D6", tcx, tcy, BOX, 2);
-        int tx = x0 + K(54);
-        if (!in.song.empty()) {
-            Tx(fSm, Fit(fSm, in.song, xr - tx), tx, KY(W_MUSIC, 586), TA_LEFT);
-            HFONT fA = F(11, FW_NORMAL); Tx(fA, Fit(fA, in.artist, xr - tx), tx, KY(W_MUSIC, 602), TA_LEFT, 1);
-        } else { Tx(fSm, L"Not  playing", tx, KY(W_MUSIC, 586), TA_LEFT, 1); Tx(F(11, FW_NORMAL), L"Spotify", tx, KY(W_MUSIC, 602), TA_LEFT, 1); }
-    }
-    // battery rings, 2 x 2
-    const int rr = K(28); const float sw = float(4.5 * k);
-    auto ringC = [&](size_t i, int& cx, int& cy) { cx = x0 + K(i % 2 ? 122 : 42); cy = KY(W_BATT, i < 2 ? 693 : 773); };
-    if (!on[W_BATT]) in.dev.clear();
-    HFONT fIco = F(16, FW_NORMAL, L"Segoe Fluent Icons");
-    for (size_t i = 0; i < in.dev.size(); i++) { int cx, cy; ringC(i, cx, cy); Tx(fIco, std::wstring(1, in.dev[i].glyph), cx, cy, BOX); }
-    // analog clock numbers
-    const int acx = x0 + K(84), acy = KY(W_ANALOG, 898), ar = K(77);
-    HFONT fAn = F(13, FW_MEDIUM);
-    for (int n = 1; on[W_ANALOG] && n <= 12; n++) {
-        double ang = (n * 30 - 90) * 3.14159265 / 180;
-        Tx(fAn, std::to_wstring(n), acx + int(cos(ang) * ar * 0.76), acy + int(sin(ang) * ar * 0.76), BOX);
-    }
+    auto roundRect = [](GraphicsPath& p, const RectF& r, float rad) {
+        float d = std::min(rad * 2, std::min(r.Width, r.Height));
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.X + r.Width - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90); p.AddArc(r.X, r.Y + r.Height - d, d, d, 90, 90); p.CloseFigure();
+    };
 
     // ---------- passes (back to front) ----------
-    if (on[W_ANALOG]) {
+    if (img) {   // the user's picture (cropped square, made by LiveWall Settings), rounded corners
+        Bitmap src(imgPath.c_str());
+        if (src.GetLastStatus() == Ok) {
+            const int ix = int(imgRect.X), iy = int(imgRect.Y), iw = int(imgRect.Width);
+            Dib pic(iw, iw);
+            { Graphics g(pic.dc); g.SetInterpolationMode(InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.DrawImage(&src, 0, 0, iw, iw); }
+            m.Clear();
+            { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255)); GraphicsPath p; roundRect(p, imgRect, float(K(22))); g.FillPath(&b, &p); }
+            GdiFlush();
+            for (int y = 0; y < iw; y++) for (int x = 0; x < iw; x++) {
+                int sx = ix + x, sy = iy + y; if (sx < 0 || sy < 0 || sx >= W || sy >= H) continue;
+                int cov = m.px[size_t(sy) * W + sx] >> 8 & 255; if (!cov) continue;
+                uint32_t c = pic.px[size_t(y) * iw + x];
+                Blend(out.px[size_t(sy) * W + sx], c >> 16 & 255, c >> 8 & 255, c & 255, cov);
+            }
+        }
+    }
+    if (analog) {
         pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
                    g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 255, 255, 255, 30);                   // clock face, frosted glass
         pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), float(1.3 * k));
                    g.DrawEllipse(&p, float(acx - ar), float(acy - ar), float(2 * ar), float(2 * ar)); }, 255, 255, 255, 70);   // its rim
     }
-    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), sw);
-               for (size_t i = 0; i < in.dev.size(); i++) { int cx, cy; ringC(i, cx, cy); g.DrawEllipse(&p, float(cx - rr), float(cy - rr), float(2 * rr), float(2 * rr)); } },
-         255, 255, 255, 60);                                                                                // ring tracks
+    if (!rings.empty())
+        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), sw);
+                   for (auto& r : rings) g.DrawEllipse(&p, float(r.cx - rr), float(r.cy - rr), float(2 * rr), float(2 * rr)); }, 255, 255, 255, 60);   // ring tracks
+    auto cells = [&](int lv) { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+                               for (auto& r : ghCells[lv]) { GraphicsPath p; roundRect(p, r, float(2.2 * k)); g.FillPath(&b, &p); } };
+    if (!ghCells[0].empty()) pass([&] { cells(0); }, 255, 255, 255, 34);   // empty days, frosted
     { m.Clear(); drawTexts(-1); GdiFlush(); Shadow(out, Grab(m), std::max(1, K(2)), std::max(1, K(1)), 90); }   // tight text shadow
     auto arcs = [&](int want) {   // 0 white, 1 charging (green), 2 low (red)
         Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
         Pen p(Color(255, 255, 255, 255), sw); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
-        for (size_t i = 0; i < in.dev.size(); i++) {
-            auto& d = in.dev[i]; int kind = d.charging ? 1 : d.level < 20 ? 2 : 0;
+        for (auto& r : rings) {
+            auto& d = in.dev[r.dev]; int kind = d.charging ? 1 : d.level < 20 ? 2 : 0;
             if (kind != want || d.level <= 0) continue;
-            int cx, cy; ringC(i, cx, cy);
-            g.DrawArc(&p, float(cx - rr), float(cy - rr), float(2 * rr), float(2 * rr), -90.f, float(std::min(100, d.level)) * 3.6f);
+            g.DrawArc(&p, float(r.cx - rr), float(r.cy - rr), float(2 * rr), float(2 * rr), -90.f, float(std::min(100, d.level)) * 3.6f);
         }
     };
     pass([&] {
         arcs(0);
         Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-        if (on[W_CAL]) g.FillEllipse(&b, float(gL.todayX - K(10)), float(gL.todayY - K(10)), float(K(20)), float(K(20)));   // today
-        if (on[W_MUSIC]) g.FillEllipse(&b, float(tcx - K(22)), float(tcy - K(22)), float(K(44)), float(K(44)));   // music tile
-        for (size_t i = 0; on[W_AI] && i < in.ai.size(); i++) {                                                   // pace triangles
-            if (!in.ai[i].trend) continue;
-            float tx0 = float(x0 + K(1)), ty = float(KY(W_AI, 484 + i * 19) - K(4)), tw = float(K(7)), th = float(K(6));
-            PointF up[3] = {{tx0, ty + th / 2}, {tx0 + tw, ty + th / 2}, {tx0 + tw / 2, ty - th / 2}};
-            PointF dn[3] = {{tx0, ty - th / 2}, {tx0 + tw, ty - th / 2}, {tx0 + tw / 2, ty + th / 2}};
-            g.FillPolygon(&b, in.ai[i].trend > 0 ? up : dn, 3);
+        if (cal) g.FillEllipse(&b, float(gL.todayX - K(10)), float(gL.todayY - K(10)), float(K(20)), float(K(20)));   // today
+        if (music) g.FillEllipse(&b, float(tcx - K(22)), float(tcy - K(22)), float(K(44)), float(K(44)));             // music tile
+        for (auto& t : tris) {                                                                                         // pace triangles
+            float tw = float(K(7)), th = float(K(6));
+            PointF up[3] = {{t.x, t.y + th / 2}, {t.x + tw, t.y + th / 2}, {t.x + tw / 2, t.y - th / 2}};
+            PointF dn[3] = {{t.x, t.y - th / 2}, {t.x + tw, t.y - th / 2}, {t.x + tw / 2, t.y + th / 2}};
+            g.FillPolygon(&b, t.up ? up : dn, 3);
         }
-        double hA = ((st.wHour % 12) + st.wMinute / 60.0) * 30 - 90, mA = st.wMinute * 6 - 90;   // hands
-        auto hand = [&](double deg, double len, float w) {
-            Pen p(Color(255, 255, 255, 255), w); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
-            double r = deg * 3.14159265 / 180;
-            g.DrawLine(&p, float(acx), float(acy), float(acx + cos(r) * ar * len), float(acy + sin(r) * ar * len));
-        };
-        if (on[W_ANALOG]) {
+        if (analog) {
+            double hA = ((st.wHour % 12) + st.wMinute / 60.0) * 30 - 90, mA = st.wMinute * 6 - 90;   // hands
+            auto hand = [&](double deg, double len, float w) {
+                Pen p(Color(255, 255, 255, 255), w); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+                double r = deg * 3.14159265 / 180;
+                g.DrawLine(&p, float(acx), float(acy), float(acx + cos(r) * ar * len), float(acy + sin(r) * ar * len));
+            };
             hand(hA, 0.50, float(5.5 * k)); hand(mA, 0.80, float(3.5 * k));
             g.FillEllipse(&b, float(acx - K(4.5)), float(acy - K(4.5)), float(K(9)), float(K(9)));
         }
     }, 255, 255, 255, 238);
     pass([&] { arcs(1); }, 48, 209, 88, 255);
     pass([&] { arcs(2); }, 255, 69, 58, 255);
+    static const BYTE green[5][3] = {{0, 0, 0}, {14, 68, 41}, {0, 109, 50}, {38, 166, 65}, {57, 211, 83}};   // GitHub's dark-theme greens
+    for (int lv = 1; lv <= 4; lv++) if (!ghCells[lv].empty()) pass([&] { cells(lv); }, green[lv][0], green[lv][1], green[lv][2], 255);
     pass([&] { drawTexts(0); }, 255, 255, 255, 238);
     pass([&] { drawTexts(1); }, 255, 255, 255, 135);
-    pass([&] { drawTexts(2); }, 0, 0, 0, 255);
-    for (HFONT f : fonts) DeleteObject(f);
+    pass([&] { drawTexts(2); }, 0, 0, 0, 255);    for (HFONT f : fonts) DeleteObject(f);
 }
 
 static void ShowLayer(Dib& d, BYTE alpha) {   // a premultiplied picture into the overlay window
@@ -1818,10 +1934,15 @@ enum { T_MINUTE = 10, T_INPUT = 11, T_FADE = 13, T_SWAP = 14, WM_APP_INPUT = WM_
 // Weather refresh in the background while the lock screen is up (cache older than 30 min), then redraw.
 static volatile LONG gWxBusy;
 static void WeatherRefresh() {
-    if (!WeatherStale() || InterlockedExchange(&gWxBusy, 1)) return;
-    CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
-        if (WeatherFetch()) PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
-        InterlockedExchange(&gWxBusy, 0); return 0; }, nullptr, 0, nullptr));
+    if (WeatherStale() && !InterlockedExchange(&gWxBusy, 1))
+        CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+            if (WeatherFetch()) PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
+            InterlockedExchange(&gWxBusy, 0); return 0; }, nullptr, 0, nullptr));
+    static volatile LONG ghBusy;   // GitHub too, hourly
+    if (GitHubStale() && !InterlockedExchange(&ghBusy, 1))
+        CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+            if (GitHubFetch()) PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
+            InterlockedExchange(&ghBusy, 0); return 0; }, nullptr, 0, nullptr));
 }
 
 // Cross-fades between the curtain (video + clock above everything) and the sign-in screen. The overlay window takes a
@@ -2044,7 +2165,7 @@ static void Activate() {
 
 static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const std::wstring& profile, const std::wstring& frame, bool preview, bool standby) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    gL.preview = preview; gL.pob = pob; gL.mon = PrimaryRect(); gL.startTick = GetTickCount();
+    gL.preview = preview; gL.pob = pob; gL.mon = PrimaryRect(); gL.startTick = GetTickCount(); gL.profile = profile;
     SetupFonts(profile);
     WNDCLASSW wc{}; wc.hInstance = hi; wc.lpfnWndProc = LockProc; wc.lpszClassName = L"LiveWallLock";
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
@@ -2537,7 +2658,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         RECT m = PrimaryRect(); Dib out(m.right - m.left, m.bottom - m.top);
         LoadDepth(argc > 4 ? argv[4] : MaskFor(argv[2]), out.w, out.h);
         if (WeatherStale()) WeatherFetch();
-        wchar_t prof[MAX_PATH]; ExpandEnvironmentStringsW(L"%USERPROFILE%", prof, MAX_PATH);
+        if (GitHubStale()) GitHubFetch();
+        wchar_t prof[MAX_PATH]; ExpandEnvironmentStringsW(L"%USERPROFILE%", prof, MAX_PATH); gL.profile = prof;
         gAILocal = AiRowsFromCswap(RunCapture(nullptr, L"\"" + std::wstring(prof) + L"\\.local\\bin\\cswap.exe\" list --json"));
         Gdiplus::Bitmap bg(argv[2]); SceneTint(&bg);
         LARGE_INTEGER q0, q1, qf; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
