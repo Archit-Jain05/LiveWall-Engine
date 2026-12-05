@@ -94,7 +94,12 @@
         </DockPanel>
 
         <!-- Pages -->
-        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" Padding="24,22,36,28">
+        <Grid Grid.Column="1">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" Padding="24,22,36,28">
             <Grid MaxWidth="860" HorizontalAlignment="Left">
 
                 <!-- ===================== Desktop ===================== -->
@@ -414,5 +419,23 @@
 
             </Grid>
         </ScrollViewer>
+
+        <!-- Unsaved changes: nothing reaches the desktop or the lock screen until Save -->
+        <Border x:Name="SaveBar" Grid.Row="1" Visibility="Collapsed" Margin="24,0,36,16" Padding="18,12" CornerRadius="10"
+                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button Content="Discard" Width="96" Margin="0,0,8,0" Click="Discard_Click" />
+                    <Button Content="Save" Width="96" Click="Save_Click" Style="{DynamicResource AccentButtonStyle}" ToolTip="Save (Ctrl+S)" />
+                </StackPanel>
+                <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE7BA;" FontSize="16" VerticalAlignment="Center" Margin="0,0,12,0"
+                           Foreground="{DynamicResource SystemFillColorCautionBrush}" />
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Unsaved changes" FontSize="14" FontWeight="SemiBold" />
+                    <TextBlock Text="The previews show them; your desktop and lock screen change when you save." Style="{StaticResource RowNote}" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+        </Grid>
     </Grid>
 </Window>

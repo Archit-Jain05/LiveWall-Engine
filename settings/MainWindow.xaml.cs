@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
@@ -56,6 +57,15 @@ public partial class MainWindow : Window
         int cr = Array.IndexOf(args, "--crop");   // straight to the framing editor with a picture (tests)
         if (cr > 0 && cr + 1 < args.Length) Loaded += (_, _) => { ShowPage("Widgets"); new CropWindow(args[cr + 1], new Frame()) { Owner = this }.ShowDialog(); };
         Activated += (_, _) => { LoadAll(); RequestPreview(); };   // the tray may have changed something meanwhile
+        Settings.PendingChanged += () => SaveBar.Visibility = Settings.HasChanges ? Visibility.Visible : Visibility.Collapsed;
+        InputBindings.Add(new KeyBinding(new SaveCommand(this), Key.S, ModifierKeys.Control));
+        Closing += (_, e) =>
+        {
+            if (!Settings.HasChanges) return;
+            MessageBoxResult r = MessageBox.Show(this, "Save your changes before closing?", "LiveWall", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+            if (r == MessageBoxResult.Yes) Settings.Save();
+            else if (r == MessageBoxResult.Cancel) e.Cancel = true;
+        };
         Deactivated += (_, _) => TrimMemory();                          // in the background: give the memory back
     }
 
@@ -369,6 +379,23 @@ public partial class MainWindow : Window
         Settings.SetDw("ImageSlideMinutes", int.Parse((string)item.Tag));
         RequestPreview();
     }
+    // ---------------- save / discard ----------------
+    void Save_Click(object sender, RoutedEventArgs e) => SaveNow();
+    void SaveNow() { if (!Settings.HasChanges) return; Settings.Save(); LoadAll(); }
+    void Discard_Click(object sender, RoutedEventArgs e)
+    {
+        Settings.Discard();
+        foreach (Widget w in widgets.ToList()) widgets.Remove(w);
+        foreach (Widget w in Widget.Load()) { w.PropertyChanged += (_, _) => SaveWidgets(); widgets.Add(w); }
+        LoadAll(); RequestPreview(); RenderThumbs();
+    }
+    sealed class SaveCommand(MainWindow w) : ICommand
+    {
+        public event EventHandler? CanExecuteChanged { add { } remove { } }
+        public bool CanExecute(object? p) => true;
+        public void Execute(object? p) => w.SaveNow();
+    }
+
     // ---------------- about ----------------
     void Restart_Click(object sender, RoutedEventArgs e)
     {
@@ -434,12 +461,18 @@ public partial class MainWindow : Window
         if (thumbsAgain) { thumbsAgain = false; RenderThumbs(); }
     }
 
-    static Task Render(string still, string file, int? style) => Task.Run(() =>
+    static Task Render(string still, string file, int? style)
+    {
+        var pendingEnv = Settings.PreviewEnvironment().ToList();   // read on the UI thread
+        return Task.Run(() => RenderNow(still, file, style, pendingEnv));
+    }
+    static void RenderNow(string still, string file, int? style, List<KeyValuePair<string, string>> pendingEnv)
     {
         var psi = new ProcessStartInfo(Settings.ExePath, $"--render \"{still}\" \"{file}\"") { UseShellExecute = false, CreateNoWindow = true };
         if (style != null) psi.Environment["LW_STYLE"] = style.Value.ToString();
+        foreach (var (k, v) in pendingEnv) psi.Environment[k] = v;   // unsaved changes show in the preview
         try { using Process? p = Process.Start(psi); p?.WaitForExit(20000); } catch { }
-    });
+    }
 
     static BitmapSource? LoadBitmap(string file, int width)
     {

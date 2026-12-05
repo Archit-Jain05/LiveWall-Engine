@@ -15,32 +15,58 @@ static class Settings
 {
     const string Key = @"Software\LiveWall";
 
-    public static int Dw(string name, int def)
+    // Changes wait here until Save (the bar at the bottom of the window): reads see them, the registry doesn't.
+    // A value of null means "remove it" (back to the default). Setting a value back to what's saved drops it.
+    static readonly Dictionary<string, object?> pending = new();
+    const string RunValue = "\u0001Run";   // Start with Windows (another key)
+    public static event Action? PendingChanged;
+    public static bool HasChanges => pending.Count > 0;
+
+    static object? Saved(string name)
     {
+        if (name == RunValue) return SavedStartWithWindows;
         using RegistryKey? k = Registry.CurrentUser.OpenSubKey(Key);
-        return k?.GetValue(name) is int v ? v : def;
+        return k?.GetValue(name);
     }
-    public static void SetDw(string name, int v)
+    static void Stage(string name, object? value)
     {
-        using RegistryKey k = Registry.CurrentUser.CreateSubKey(Key);
-        k.SetValue(name, v, RegistryValueKind.DWord);
-    }
-    public static string Str(string name, string def = "")
-    {
-        using RegistryKey? k = Registry.CurrentUser.OpenSubKey(Key);
-        return k?.GetValue(name) as string ?? def;
-    }
-    public static void SetStr(string name, string v)
-    {
-        using RegistryKey k = Registry.CurrentUser.CreateSubKey(Key);
-        k.SetValue(name, v, RegistryValueKind.String);
-    }
-    public static void Delete(string name)
-    {
-        using RegistryKey k = Registry.CurrentUser.CreateSubKey(Key);
-        k.DeleteValue(name, false);
+        if (Equals(Saved(name), value)) pending.Remove(name); else pending[name] = value;
+        PendingChanged?.Invoke();
     }
 
+    public static int Dw(string name, int def)
+    {
+        if (pending.TryGetValue(name, out object? p)) return p is int i ? i : def;
+        return Saved(name) is int v ? v : def;
+    }
+    public static void SetDw(string name, int v) => Stage(name, v);
+    public static string Str(string name, string def = "")
+    {
+        if (pending.TryGetValue(name, out object? p)) return p as string ?? def;
+        return Saved(name) as string ?? def;
+    }
+    public static void SetStr(string name, string v) => Stage(name, v);
+    public static void Delete(string name) => Stage(name, null);
+
+    /// <summary>Writes every waiting change; the tray app and the lock screen service pick them up at once.</summary>
+    public static void Save()
+    {
+        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key))
+            foreach (var (name, value) in pending)
+            {
+                if (name == RunValue) continue;
+                if (value == null) k.DeleteValue(name, false);
+                else k.SetValue(name, value, value is int ? RegistryValueKind.DWord : RegistryValueKind.String);
+            }
+        if (pending.TryGetValue(RunValue, out object? run)) SavedStartWithWindows = run is true;
+        pending.Clear();
+        PendingChanged?.Invoke();
+    }
+    public static void Discard() { pending.Clear(); PendingChanged?.Invoke(); }
+
+    /// <summary>Unsaved changes for livewall.exe --render, so previews show them (LW_SET_name; empty = default).</summary>
+    public static IEnumerable<KeyValuePair<string, string>> PreviewEnvironment() =>
+        pending.Where(p => p.Key != RunValue).Select(p => new KeyValuePair<string, string>("LW_SET_" + p.Key, p.Value?.ToString() ?? ""));
     /// <summary>livewall.exe: recorded by the tray app at start; else the folder above this app.</summary>
     public static string ExePath
     {
@@ -73,6 +99,11 @@ static class Settings
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     public static bool StartWithWindows
+    {
+        get => pending.TryGetValue(RunValue, out object? p) ? p is true : SavedStartWithWindows;
+        set => Stage(RunValue, value);
+    }
+    static bool SavedStartWithWindows
     {
         get
         {
