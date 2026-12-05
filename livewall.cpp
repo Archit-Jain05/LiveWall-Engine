@@ -794,7 +794,9 @@ static const ClockLook kLooks[] = {
     {L"Rounded",        100, FW_MEDIUM, 150, 112, 1.00, 0.000, 0.042, 0.035, 0.17,  true,  false, true,  2},
     {L"Compressed",     100, FW_BOLD,   560, 118, 1.65, 0.016, 0.003, 0.030, 0.00,  false, false, false, 3},
     {L"Classic (left)", 100, FW_NORMAL, 112, 430, 1.00, 0.000, 0.014, 0.030, 0.13,  true,  true,  false, 0},
-};enum { C_STYLE = 50 };
+};enum { C_STYLE = 50, C_COLOR = 60, C_WIDGET = 70 };
+static const wchar_t* kWidgets[] = {L"Calendar", L"Weather", L"Claude usage", L"Now playing", L"Battery", L"Analog clock"};   // WidgetMask bits
+static COLORREF gCustomColors[16];   // the colour picker's custom swatches, this session
 
 static void ShowMenu(HWND h) {
     bool pob = RegDw(HKEY_CURRENT_USER, APP_KEY, L"PauseOnBattery", 1);
@@ -820,6 +822,16 @@ static void ShowMenu(HWND h) {
     HMENU styles = CreatePopupMenu(); DWORD cs = RegDw(HKEY_CURRENT_USER, APP_KEY, L"ClockStyle", 0);
     for (int i = 0; i < 4; i++) AppendMenuW(styles, MF_STRING | (DWORD(i) == cs ? MF_CHECKED : 0), C_STYLE + i, kLooks[i].name);
     AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)styles, L"Lock clock style");
+    HMENU colors = CreatePopupMenu(); DWORD cc = RegDw(HKEY_CURRENT_USER, APP_KEY, L"ClockColor", CLR_INVALID);
+    AppendMenuW(colors, MF_STRING | (cc == CLR_INVALID ? MF_CHECKED : 0), C_COLOR, L"Match wallpaper");
+    AppendMenuW(colors, MF_STRING | (cc == RGB(255, 255, 255) ? MF_CHECKED : 0), C_COLOR + 1, L"White");
+    AppendMenuW(colors, MF_STRING | (cc == RGB(0, 0, 0) ? MF_CHECKED : 0), C_COLOR + 2, L"Black");
+    bool custom = cc != CLR_INVALID && cc != RGB(255, 255, 255) && cc != RGB(0, 0, 0);
+    AppendMenuW(colors, MF_STRING | (custom ? MF_CHECKED : 0), C_COLOR + 3, L"Custom colour\x2026");
+    AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)colors, L"Lock clock colour");
+    HMENU widgets = CreatePopupMenu(); DWORD wm = RegDw(HKEY_CURRENT_USER, APP_KEY, L"Widgets", 0x3F);
+    for (int i = 0; i < 6; i++) AppendMenuW(widgets, MF_STRING | (wm >> i & 1 ? MF_CHECKED : 0), C_WIDGET + i, kWidgets[i]);
+    AppendMenuW(m, MF_POPUP | (svc ? 0 : MF_GRAYED), (UINT_PTR)widgets, L"Lock screen widgets");
     AppendMenuW(m, MF_STRING, C_SERVICE, svc ? L"Remove lock screen service (admin)" : L"Install lock screen service (admin)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, C_EXIT, L"Exit");
@@ -849,7 +861,19 @@ static void ShowMenu(HWND h) {
     case C_DEPTH: SetDw(L"DepthEffect", !depth); break;   // the lock screen reads it on its next redraw
     case C_SERVICE: ShellExecuteW(nullptr, L"runas", exe.c_str(), svc ? L"--uninstall" : L"--install", nullptr, SW_HIDE); break;
     case C_EXIT: DestroyWindow(h); break;
-    default: if (cmd >= C_STYLE && cmd < C_STYLE + 4) SetDw(L"ClockStyle", cmd - C_STYLE); break;   // the lock screen redraws at once
+    default:   // the lock screen redraws at once for all of these
+        if (cmd >= C_STYLE && cmd < C_STYLE + 4) SetDw(L"ClockStyle", cmd - C_STYLE);
+        else if (cmd == C_COLOR) RegDeleteKeyValueW(HKEY_CURRENT_USER, APP_KEY, L"ClockColor");
+        else if (cmd == C_COLOR + 1) SetDw(L"ClockColor", RGB(255, 255, 255));
+        else if (cmd == C_COLOR + 2) SetDw(L"ClockColor", RGB(0, 0, 0));
+        else if (cmd == C_COLOR + 3) {
+            DWORD cur = RegDw(HKEY_CURRENT_USER, APP_KEY, L"ClockColor", RGB(255, 255, 255));
+            CHOOSECOLORW c{sizeof c}; c.hwndOwner = h; c.rgbResult = cur == CLR_INVALID ? RGB(255, 255, 255) : cur;
+            c.lpCustColors = gCustomColors; c.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
+            if (ChooseColorW(&c)) SetDw(L"ClockColor", c.rgbResult);
+        }
+        else if (cmd >= C_WIDGET && cmd < C_WIDGET + 6) SetDw(L"Widgets", wm ^ (1u << (cmd - C_WIDGET)));
+        break;
     }
 }
 
@@ -1137,6 +1161,16 @@ static int ClockStyle() {
     if (const char* e = getenv("LW_STYLE")) v = DWORD(atoi(e));   // --render tests
     return int(std::min<DWORD>(v, 3));
 }
+// Tray "Lock clock colour": CLR_INVALID = match the wallpaper (tint), else a colour the user picked.
+static COLORREF ClockColorSetting() {
+    std::wstring k = UserKey(L"Software\\LiveWall");
+    return k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"ClockColor", CLR_INVALID) : RegDw(HKEY_USERS, k.c_str(), L"ClockColor", CLR_INVALID);
+}
+// Tray "Lock screen widgets": one bit each, in column order (see kWidgets).
+static DWORD WidgetMask() {
+    std::wstring k = UserKey(L"Software\\LiveWall");
+    return k.empty() ? RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"Widgets", 0x3F) : RegDw(HKEY_USERS, k.c_str(), L"Widgets", 0x3F);
+}
 static std::wstring UserShortTime() {
     std::wstring k = UserKey(L"Control Panel\\International");
     return k.empty() ? RegStr(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortTime", L"HH:mm")
@@ -1378,7 +1412,8 @@ static void DrawOverlay(Dib& out) {
     SYSTEMTIME st; GetLocalTime(&st);
     if (const char* ft = getenv("LW_TIME")) { st.wHour = WORD(atoi(ft) / 100); st.wMinute = WORD(atoi(ft) % 100); }   // --render tests: HHMM
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
-    {   // soft dark fade from the left edge so the widget column reads over bright neon (no card)
+    const DWORD wid = WidgetMask();
+    if (wid & 0x3F) {   // soft dark fade from the left edge so the widget column reads over bright neon (no card)
         const int sx = K(620);
         for (int x = 0; x < std::min(sx, W); x++) {
             const int flat = K(250);   // full strength under the column, then fading out
@@ -1557,10 +1592,13 @@ static void DrawOverlay(Dib& out) {
                 if (pid[i] >= 0 && pArea[pid[i]] < 0.15 * gArea[glyphOf[pid[i]]]) cov[i] = 0;
         }
         // Colour: tints follow the wallpaper, dark on a mid or bright scene and light on a dark one (like iPadOS).
-        COLORREF col = RGB(244, 245, 248); int alpha = 255;
-        if (LK.tone == 1) col = gL.tintL > 0.30 ? Tone(0.10, 0.40, 0.60) : Tone(0.82, 0.30, 0.60);
-        else if (LK.tone == 2) col = gL.tintL > 0.70 ? Tone(0.22, 0.35, 0.65) : Tone(0.85, 0.45, 0.75);
-        else if (LK.tone == 3) { col = gL.tintL > 0.30 ? Tone(0.17, 0.35, 0.55) : Tone(0.78, 0.25, 0.45); alpha = 165; }
+        COLORREF col = RGB(244, 245, 248); int alpha = 255, tone = LK.tone;
+        COLORREF pick = ClockColorSetting();
+        if (pick != CLR_INVALID) { col = pick; tone = tone == 3 ? -1 : -2; }   // the user's colour (the see-through style stays see-through)
+        if (tone == -1) alpha = 165;
+        else if (tone == 1) col = gL.tintL > 0.30 ? Tone(0.10, 0.40, 0.60) : Tone(0.82, 0.30, 0.60);
+        else if (tone == 2) col = gL.tintL > 0.70 ? Tone(0.22, 0.35, 0.65) : Tone(0.85, 0.45, 0.75);
+        else if (tone == 3) { col = gL.tintL > 0.30 ? Tone(0.17, 0.35, 0.55) : Tone(0.78, 0.25, 0.45); alpha = 165; }
         for (int y = y0; y < y1; y++)
             for (int x = 0; x < W; x++) {
                 int c = cov[size_t(y - y0) * W + x]; if (!c) continue;
@@ -1575,10 +1613,15 @@ static void DrawOverlay(Dib& out) {
         wchar_t dl[64]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd d MMMM", dl, 64, nullptr); _wcsupr(dl);
         Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top) - K(22), TA_LEFT);
     }
-    // ---------- left column ----------
+    // ---------- left column: blocks the user can hide (tray); the ones below move up ----------
     const int x0 = K(56), cw = K(168), xr = x0 + cw;
+    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_N };
+    const double blockTop[W_N + 1] = {90, 290, 470, 562, 660, 818, 990};   // layout units: where each block starts
+    bool on[W_N]; double off[W_N]; double shift = 0;
+    for (int b = 0; b < W_N; b++) { on[b] = wid >> b & 1; off[b] = shift; if (!on[b]) shift += blockTop[b + 1] - blockTop[b]; }
+    auto KY = [&](int b, double v) { return K(v - off[b]); };
     // calendar
-    {
+    if (on[W_CAL]) {
         HFONT fLbl = F(11.5, FW_BOLD), fWk = F(10, FW_BOLD), fNum = F(11.5, FW_MEDIUM), fNumB = F(11.5, FW_BOLD);
         wchar_t mon[32]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM", mon, 32, nullptr); _wcsupr(mon);
         Tx(fLbl, mon, x0 + K(3), K(104), TA_LEFT);
@@ -1606,55 +1649,61 @@ static void DrawOverlay(Dib& out) {
     }
     // weather
     HFONT fSm = F(12, FW_MEDIUM), fSmB = F(12, FW_BOLD), fWx = F(16, FW_NORMAL, L"Segoe UI Symbol"), fWxS = F(13.5, FW_NORMAL, L"Segoe UI Symbol");
-    if (in.wx) {
-        Tx(F(35, FW_NORMAL), std::to_wstring(in.temp) + L"\x00B0", x0, K(331), TA_LEFT);
-        Tx(fWx, WeatherGlyph(in.code), xr, K(306), TA_RIGHT);
-        Tx(fSm, L"\x2191" + std::to_wstring(in.hi) + L"\x00B0", xr, K(322), TA_RIGHT);
-        Tx(fSm, L"\x2193" + std::to_wstring(in.lo) + L"\x00B0", xr, K(337), TA_RIGHT);
+    if (!on[W_WX]) {}
+    else if (in.wx) {
+        Tx(F(35, FW_NORMAL), std::to_wstring(in.temp) + L"\x00B0", x0, KY(W_WX, 331), TA_LEFT);
+        Tx(fWx, WeatherGlyph(in.code), xr, KY(W_WX, 306), TA_RIGHT);
+        Tx(fSm, L"\x2191" + std::to_wstring(in.hi) + L"\x00B0", xr, KY(W_WX, 322), TA_RIGHT);
+        Tx(fSm, L"\x2193" + std::to_wstring(in.lo) + L"\x00B0", xr, KY(W_WX, 337), TA_RIGHT);
         for (int i = 0; i < 4; i++) {
             SYSTEMTIME dd = st; FILETIME ft; SystemTimeToFileTime(&dd, &ft);
             ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}}; u.QuadPart += ULONGLONG(i + 1) * 864000000000ULL;
             ft = {u.LowPart, u.HighPart}; FileTimeToSystemTime(&ft, &dd);
             wchar_t dn[16]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &dd, L"ddd", dn, 16, nullptr);
-            int by = K(368 + i * 25);
+            int by = KY(W_WX, 368 + i * 25);
             Tx(fSm, dn, x0, by, TA_LEFT);
             Tx(fWxS, WeatherGlyph(in.dCode[i]), x0 + K(46), by, TA_LEFT);
             Tx(fSm, std::to_wstring(in.dLo[i]), xr - K(33), by, TA_RIGHT, 1);
             Tx(fSmB, std::to_wstring(in.dHi[i]) + L"\x00B0", xr, by, TA_RIGHT);
         }
-    } else Tx(fSm, L"Weather unavailable", x0, K(331), TA_LEFT, 1);
+    } else Tx(fSm, L"Weather unavailable", x0, KY(W_WX, 331), TA_LEFT, 1);
     // AI limits: weekly %, a triangle when the pace is known (up = using it faster than the week allows)
-    for (size_t i = 0; i < in.ai.size(); i++) {
-        int by = K(484 + i * 19);
+    for (size_t i = 0; on[W_AI] && i < in.ai.size(); i++) {
+        int by = KY(W_AI, 484 + i * 19);
         Tx(fSm, in.ai[i].name, x0 + K(11), by, TA_LEFT);
         Tx(fSm, std::to_wstring(in.ai[i].pct) + L"%", xr, by, TA_RIGHT);
     }
     // now playing
-    const int tcx = x0 + K(22), tcy = K(590);
-    Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE8D6", tcx, tcy, BOX, 2);
-    int tx = x0 + K(54);
-    if (!in.song.empty()) {
-        Tx(fSm, Fit(fSm, in.song, xr - tx), tx, K(586), TA_LEFT);
-        HFONT fA = F(11, FW_NORMAL); Tx(fA, Fit(fA, in.artist, xr - tx), tx, K(602), TA_LEFT, 1);
-    } else { Tx(fSm, L"Not  playing", tx, K(586), TA_LEFT, 1); Tx(F(11, FW_NORMAL), L"Spotify", tx, K(602), TA_LEFT, 1); }
+    const int tcx = x0 + K(22), tcy = KY(W_MUSIC, 590);
+    if (on[W_MUSIC]) {
+        Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE8D6", tcx, tcy, BOX, 2);
+        int tx = x0 + K(54);
+        if (!in.song.empty()) {
+            Tx(fSm, Fit(fSm, in.song, xr - tx), tx, KY(W_MUSIC, 586), TA_LEFT);
+            HFONT fA = F(11, FW_NORMAL); Tx(fA, Fit(fA, in.artist, xr - tx), tx, KY(W_MUSIC, 602), TA_LEFT, 1);
+        } else { Tx(fSm, L"Not  playing", tx, KY(W_MUSIC, 586), TA_LEFT, 1); Tx(F(11, FW_NORMAL), L"Spotify", tx, KY(W_MUSIC, 602), TA_LEFT, 1); }
+    }
     // battery rings, 2 x 2
     const int rr = K(28); const float sw = float(4.5 * k);
-    auto ringC = [&](size_t i, int& cx, int& cy) { cx = x0 + K(i % 2 ? 122 : 42); cy = K(i < 2 ? 693 : 773); };
+    auto ringC = [&](size_t i, int& cx, int& cy) { cx = x0 + K(i % 2 ? 122 : 42); cy = KY(W_BATT, i < 2 ? 693 : 773); };
+    if (!on[W_BATT]) in.dev.clear();
     HFONT fIco = F(16, FW_NORMAL, L"Segoe Fluent Icons");
     for (size_t i = 0; i < in.dev.size(); i++) { int cx, cy; ringC(i, cx, cy); Tx(fIco, std::wstring(1, in.dev[i].glyph), cx, cy, BOX); }
     // analog clock numbers
-    const int acx = x0 + K(84), acy = K(898), ar = K(77);
+    const int acx = x0 + K(84), acy = KY(W_ANALOG, 898), ar = K(77);
     HFONT fAn = F(13, FW_MEDIUM);
-    for (int n = 1; n <= 12; n++) {
+    for (int n = 1; on[W_ANALOG] && n <= 12; n++) {
         double ang = (n * 30 - 90) * 3.14159265 / 180;
         Tx(fAn, std::to_wstring(n), acx + int(cos(ang) * ar * 0.76), acy + int(sin(ang) * ar * 0.76), BOX);
     }
 
     // ---------- passes (back to front) ----------
-    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-               g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 255, 255, 255, 30);                   // clock face, frosted glass
-    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), float(1.3 * k));
-               g.DrawEllipse(&p, float(acx - ar), float(acy - ar), float(2 * ar), float(2 * ar)); }, 255, 255, 255, 70);   // its rim
+    if (on[W_ANALOG]) {
+        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
+                   g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 255, 255, 255, 30);                   // clock face, frosted glass
+        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), float(1.3 * k));
+                   g.DrawEllipse(&p, float(acx - ar), float(acy - ar), float(2 * ar), float(2 * ar)); }, 255, 255, 255, 70);   // its rim
+    }
     pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen p(Color(255, 255, 255, 255), sw);
                for (size_t i = 0; i < in.dev.size(); i++) { int cx, cy; ringC(i, cx, cy); g.DrawEllipse(&p, float(cx - rr), float(cy - rr), float(2 * rr), float(2 * rr)); } },
          255, 255, 255, 60);                                                                                // ring tracks
@@ -1672,11 +1721,11 @@ static void DrawOverlay(Dib& out) {
     pass([&] {
         arcs(0);
         Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
-        g.FillEllipse(&b, float(gL.todayX - K(10)), float(gL.todayY - K(10)), float(K(20)), float(K(20)));   // today
-        g.FillEllipse(&b, float(tcx - K(22)), float(tcy - K(22)), float(K(44)), float(K(44)));             // music tile
-        for (size_t i = 0; i < in.ai.size(); i++) {                                                         // pace triangles
+        if (on[W_CAL]) g.FillEllipse(&b, float(gL.todayX - K(10)), float(gL.todayY - K(10)), float(K(20)), float(K(20)));   // today
+        if (on[W_MUSIC]) g.FillEllipse(&b, float(tcx - K(22)), float(tcy - K(22)), float(K(44)), float(K(44)));   // music tile
+        for (size_t i = 0; on[W_AI] && i < in.ai.size(); i++) {                                                   // pace triangles
             if (!in.ai[i].trend) continue;
-            float tx0 = float(x0 + K(1)), ty = float(K(484 + i * 19) - K(4)), tw = float(K(7)), th = float(K(6));
+            float tx0 = float(x0 + K(1)), ty = float(KY(W_AI, 484 + i * 19) - K(4)), tw = float(K(7)), th = float(K(6));
             PointF up[3] = {{tx0, ty + th / 2}, {tx0 + tw, ty + th / 2}, {tx0 + tw / 2, ty - th / 2}};
             PointF dn[3] = {{tx0, ty - th / 2}, {tx0 + tw, ty - th / 2}, {tx0 + tw / 2, ty + th / 2}};
             g.FillPolygon(&b, in.ai[i].trend > 0 ? up : dn, 3);
@@ -1687,8 +1736,10 @@ static void DrawOverlay(Dib& out) {
             double r = deg * 3.14159265 / 180;
             g.DrawLine(&p, float(acx), float(acy), float(acx + cos(r) * ar * len), float(acy + sin(r) * ar * len));
         };
-        hand(hA, 0.50, float(5.5 * k)); hand(mA, 0.80, float(3.5 * k));
-        g.FillEllipse(&b, float(acx - K(4.5)), float(acy - K(4.5)), float(K(9)), float(K(9)));
+        if (on[W_ANALOG]) {
+            hand(hA, 0.50, float(5.5 * k)); hand(mA, 0.80, float(3.5 * k));
+            g.FillEllipse(&b, float(acx - K(4.5)), float(acy - K(4.5)), float(K(9)), float(K(9)));
+        }
     }, 255, 255, 255, 238);
     pass([&] { arcs(1); }, 48, 209, 88, 255);
     pass([&] { arcs(2); }, 255, 69, 58, 255);
