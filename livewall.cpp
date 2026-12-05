@@ -1924,10 +1924,45 @@ static void DrawOverlay(Dib& out) {
             if (!name.empty()) g.replace(at, 3, name);
             else { size_t from = at; while (from > 0 && g[from - 1] == L' ') from--; g.erase(from, at + 3 - from); }   // no name: "Good morning."
         }
-        HFONT fg = F(19, FW_MEDIUM);
-        if (LK.left) Tx(fg, g, clockX + K(4), K(LK.top + LK.cap + 34 + 38 + shiftY), TA_LEFT);
-        else if (LK.dateBelow) Tx(fg, g, W / 2, K(LK.top + shiftY) + K(LK.cap) + K(58 + 44), TA_CENTER);
-        else Tx(fg, g, W / 2, K(LK.top + LK.cap + shiftY + 54), TA_CENTER);
+        // Large: its letters up to 80% of the clock's height, a sentence to a line, as big as the room allows: from
+        // the clock (left-aligned style) or the middle (the others) to the widgets, and down to a band at the bottom.
+        double minX = 1e9, maxX = 0, minY = 1e9;
+        for (auto& p : lay) { minX = std::min(minX, p.x); maxX = std::max(maxX, p.x + p.w); minY = std::min(minY, p.y); }
+        const int rightLim = lay.empty() || side != 1 ? W - K(60) : K(minX - 50), leftLim = lay.empty() || side != 0 ? K(60) : K(maxX + 50);
+        const int gx = LK.left ? clockX + K(4) : W / 2;
+        const int availW = LK.left ? rightLim - gx : 2 * std::min(W / 2 - leftLim, rightLim - W / 2);
+        const int gTop = LK.left ? K(LK.top + LK.cap + 34 + shiftY) + K(26) : LK.dateBelow ? K(LK.top + shiftY) + K(LK.cap) + K(58 + 26) : K(LK.top + LK.cap + shiftY) + K(36);
+        const int gBottom = !lay.empty() && side == 3 ? K(minY - 30) : H - K(40);
+        std::vector<std::wstring> sentences;   // "Late one tonight, Archit." | "Go easy on yourself."
+        for (size_t p = 0; p < g.size();) {
+            size_t e = g.find_first_of(L".?!", p);
+            while (e != std::wstring::npos && e + 1 < g.size() && g[e + 1] != L' ') e = g.find_first_of(L".?!", e + 1);
+            e = e == std::wstring::npos ? g.size() : e + 1;
+            std::wstring snt = g.substr(p, e - p); while (!snt.empty() && snt[0] == L' ') snt.erase(0, 1);
+            if (!snt.empty()) sentences.push_back(snt);
+            p = e;
+        }
+        HFONT fg = nullptr; std::vector<std::wstring> lines; int em = 0;
+        auto width = [&](HFONT fo, const std::wstring& t) { HGDIOBJ o = SelectObject(m.dc, fo); SIZE z{}; GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); SelectObject(m.dc, o); return int(z.cx); };
+        for (em = std::max(K(24), int(K(LK.cap) * 0.8 / 0.70)); ; em = int(em * 0.95)) {   // SF Pro's capitals are 0.70 em
+            if (fg) DeleteObject(fg);
+            fg = MakeFont(gL.faceText, em, FW_NORMAL); lines.clear();
+            for (auto& snt : sentences) {   // each sentence on its own line(s), wrapped by words
+                std::wstring cur;
+                for (size_t p = 0; p < snt.size();) {
+                    size_t e = snt.find(L' ', p); if (e == std::wstring::npos) e = snt.size();
+                    const std::wstring w = snt.substr(p, e - p), two = cur.empty() ? w : cur + L" " + w; p = e + 1;
+                    if (!cur.empty() && width(fg, two) > availW) { lines.push_back(cur); cur = w; } else cur = two;
+                }
+                if (!cur.empty()) lines.push_back(cur);
+            }
+            bool fits = gTop + int(lines.size() * em * 1.12) <= gBottom && lines.size() <= 2;
+            for (auto& l : lines) fits = fits && width(fg, l) <= availW;
+            if (fits || em <= K(24)) break;
+        }
+        fonts.push_back(fg);
+        for (size_t i = 0; i < lines.size(); i++)
+            Tx(fg, lines[i], gx, gTop + int(em * (0.82 + 1.12 * i)), LK.left ? TA_LEFT : TA_CENTER);
     }
     // ---------- widgets: each draws itself for its size. Inside a card everything follows the Pulse desktop widgets:
     // their fonts, colours, rings and the places of things within the card, in Pulse's own units (a 1x1 card is 120
@@ -2393,13 +2428,12 @@ static void DrawOverlay(Dib& out) {
                 if (!cur.empty()) lines.push_back(cur);
                 return lines;
             };
-            double size = wide && tall ? 16 : wide || tall ? 13 : 10.5; std::vector<std::wstring> lines; HFONT fq = nullptr;
+            double size = wide && tall ? 15 : wide || tall ? 11 : 8.5; std::vector<std::wstring> lines; HFONT fq = nullptr;
             for (; size >= 6; size -= 0.5) {   // the largest size at which it fits
                 fq = DP(size, FW_MEDIUM); lines = wrap(fq, q[0], K(boxW * f));
                 if (lines.size() * size * 1.75 <= boxH) break;
             }
-            const double lift = std::max(0.0, (boxH - lines.size() * size * 1.75) / 2);   // short quotes sit in the middle
-            for (size_t i = 0; i < lines.size(); i++) Tx(fq, lines[i], DX(14), DT(top + lift + i * size * 1.75, size), TA_LEFT);
+            for (size_t i = 0; i < lines.size(); i++) Tx(fq, lines[i], DX(14), DT(top + i * size * 1.75, size), TA_LEFT);
             Tx(DP(7.5, FW_NORMAL), L"\x2014 " + std::wstring(q[1]), DX(14), DT(LH - 22, 7.5), TA_LEFT, 1);
             break; }        }
     }
