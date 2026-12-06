@@ -659,7 +659,7 @@ static D3DPlayer gDesk;   // D3D11: the old EVR player froze for seconds after i
 static NOTIFYICONDATAW gNid{};
 static UINT WM_TASKBARCREATED;
 static bool gManualPause, gLocked, gDisplayOff, gCovered;
-enum { WM_TRAY = WM_APP + 1, WM_APP_SETTINGS = WM_APP + 20, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4 };
+enum { WM_TRAY = WM_APP + 1, WM_APP_SETTINGS = WM_APP + 20, T_CHECK = 1, T_SOON = 2, T_LATE = 3, T_TRIM = 4, T_SVCCHECK = 5 };
 static std::wstring gLastVideo; static bool gLastWork, gLastOn;   // what the settings watch compares against
 enum { C_VIDEO = 1, C_LOCKVIDEO, C_PAUSE, C_BATTERY, C_KEEP, C_WORK, C_DEPTH, C_AUTOSTART, C_PREVIEW, C_LOCKON, C_SERVICE, C_EXIT };
 
@@ -864,10 +864,10 @@ static const ClockLook kLooks[] = {
 };
 
 // LiveWall Settings (the WPF app in app\, next to this exe) holds every setting; the tray keeps quick actions.
-static void OpenSettings() {
+static void OpenSettings(const wchar_t* args = nullptr) {   // args: e.g. "--page Lock"
     std::wstring exe = ExePath(), app = exe.substr(0, exe.find_last_of(L'\\')) + L"\\app\\LiveWallSettings.exe";
     if (GetFileAttributesW(app.c_str()) == INVALID_FILE_ATTRIBUTES) { Log(L"settings app missing: %ls", app.c_str()); return; }
-    ShellExecuteW(nullptr, nullptr, app.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    ShellExecuteW(nullptr, nullptr, app.c_str(), args, nullptr, SW_SHOWNORMAL);
 }
 enum { C_OPEN = 100 };
 static void ShowMenu(HWND h) {
@@ -901,9 +901,26 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_TRAY:
         if (LOWORD(l) == WM_LBUTTONUP) OpenSettings();
+        else if (LOWORD(l) == NIN_BALLOONUSERCLICK) OpenSettings(L"--page Lock");   // "the lock screen is off"
         else if (LOWORD(l) == WM_RBUTTONUP) ShowMenu(h);
         return 0;
     case WM_TIMER: {
+        if (w == T_SVCCHECK) {   // a while after sign-in: is the lock screen service still there?
+            KillTimer(h, T_SVCCHECK);
+            // Gone (an antivirus removing it, say) while LiveWall's lock screen is set up (the key the install makes is
+            // still there) and switched on: say so, rather than the lock screen quietly being Windows' own.
+            HKEY lk = nullptr; const bool setUp = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\LiveWall", 0, KEY_READ, &lk) == ERROR_SUCCESS;
+            if (lk) RegCloseKey(lk);
+            if (setUp && RegDw(HKEY_CURRENT_USER, L"Software\\LiveWall", L"LockEnabled", 1) && !ServiceInstalled()) {
+                Log(L"desktop: the lock screen service is missing");
+                gNid.uFlags |= NIF_INFO; gNid.dwInfoFlags = NIIF_WARNING;
+                wcscpy(gNid.szInfoTitle, L"LiveWall's lock screen is off");
+                wcscpy(gNid.szInfo, L"Its service was removed, perhaps by an antivirus. Click here to open LiveWall and install it again.");
+                Shell_NotifyIconW(NIM_MODIFY, &gNid);
+                gNid.uFlags &= ~NIF_INFO;
+            }
+            return 0;
+        }
         if (w == T_TRIM) {   // paused: the video stays loaded (instant resume) but Windows may page its memory out
             KillTimer(h, T_TRIM);
             if (!gDesk.wantPlay) SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
@@ -964,6 +981,7 @@ static int RunDesktop(HINSTANCE hi) {
     if (!gNid.hIcon) gNid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy(gNid.szTip, L"LiveWall");
     Shell_NotifyIconW(NIM_ADD, &gNid);
+    SetTimer(gMsg, T_SVCCHECK, 45000, nullptr);   // the lock screen service still there? (after Windows has settled)
 
     WTSRegisterSessionNotification(gMsg, NOTIFY_FOR_THIS_SESSION);
     const DWORD hf = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
