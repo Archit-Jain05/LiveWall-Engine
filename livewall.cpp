@@ -1999,7 +1999,7 @@ static void DrawOverlay(Dib& out) {
         }
         HFONT fg = nullptr; std::vector<std::wstring> lines; int em = 0;
         auto width = [&](HFONT fo, const std::wstring& t) { HGDIOBJ o = SelectObject(m.dc, fo); SIZE z{}; GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); SelectObject(m.dc, o); return int(z.cx); };
-        for (em = std::max(K(20), int(K(LK.cap) * 0.56 / 0.70)); ; em = int(em * 0.95)) {   // 56% of the clock; SF Pro's capitals are 0.70 em
+        for (em = std::max(K(20), int(K(LK.cap) * 0.476 / 0.70)); ; em = int(em * 0.95)) {   // 47.6% of the clock; SF Pro's capitals are 0.70 em
             if (fg) DeleteObject(fg);
             fg = MakeFont(gL.faceText, em, FW_NORMAL); lines.clear();
             for (auto& snt : sentences) {   // each sentence on its own line(s), wrapped by words
