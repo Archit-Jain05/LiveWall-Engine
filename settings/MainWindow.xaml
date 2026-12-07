@@ -294,8 +294,17 @@
                                 </StackPanel>
                             </DockPanel>
                             <DockPanel Margin="38,12,0,0">
-                                <TextBox x:Name="GreetingName" DockPanel.Dock="Right" Width="190" LostFocus="GreetingName_LostFocus" KeyDown="GreetingName_KeyDown" />
+                                <TextBox x:Name="GreetingName" DockPanel.Dock="Right" Width="190" TextChanged="GreetingName_TextChanged" LostFocus="GreetingName_LostFocus" KeyDown="GreetingName_KeyDown" />
                                 <TextBlock Text="Your name in it" VerticalAlignment="Center" FontSize="14" />
+                            </DockPanel>
+                            <DockPanel Margin="38,12,0,0">
+                                <ComboBox x:Name="GreetingSize" DockPanel.Dock="Right" Width="190" SelectionChanged="GreetingSize_SelectionChanged" AutomationProperties.Name="Greeting text size">
+                                    <ComboBoxItem Content="Small" />
+                                    <ComboBoxItem Content="Medium" />
+                                    <ComboBoxItem Content="Large" />
+                                    <ComboBoxItem Content="Extra large" />
+                                </ComboBox>
+                                <TextBlock Text="Text size" VerticalAlignment="Center" FontSize="14" />
                             </DockPanel>
                         </StackPanel>
                     </Border>

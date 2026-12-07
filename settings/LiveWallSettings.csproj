@@ -16,7 +16,7 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- WPF's Windows 11 (Fluent) theme is marked experimental -->
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
-    <Version>1.0.1</Version>
+    <Version>1.2.0</Version>
     <!-- a small settings window: no background GC thread, compact heap -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <TieredPGO>false</TieredPGO>

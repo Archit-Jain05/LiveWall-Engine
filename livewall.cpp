@@ -1222,7 +1222,7 @@ static void MirrorUserSettings(const std::wstring& sid) {
     if (sid.empty() || !UserHiveLoaded(sid)) return;
     static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes", L"AnalogFace",
                                     L"ImageSlideMinutes2", L"ImageSlideMinutes3", L"ImageSlideMinutes4", L"WidgetRows", L"WidgetColorMode", L"WidgetColor",
-                                    L"ClockFormat", L"Greeting", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor"};
+                                    L"ClockFormat", L"Greeting", L"GreetingSize", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor"};
     std::wstring uk = sid + L"\\Software\\LiveWall";
     for (auto n : names) {
         DWORD v = 0, sz = sizeof v;
@@ -1999,7 +1999,9 @@ static void DrawOverlay(Dib& out) {
         }
         HFONT fg = nullptr; std::vector<std::wstring> lines; int em = 0;
         auto width = [&](HFONT fo, const std::wstring& t) { HGDIOBJ o = SelectObject(m.dc, fo); SIZE z{}; GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); SelectObject(m.dc, o); return int(z.cx); };
-        for (em = std::max(K(20), int(K(LK.cap) * 0.476 / 0.70)); ; em = int(em * 0.95)) {   // 47.6% of the clock; SF Pro's capitals are 0.70 em
+        static const int SIZE_PCT[] = {70, 100, 130, 160};   // Settings: small, medium, large, extra large; still cut down to what fits
+        const int sizePct = SIZE_PCT[std::min<DWORD>(UserSetting(L"GreetingSize", 1), 3)];
+        for (em = std::max(K(20), int(K(LK.cap) * 0.476 / 0.70 * sizePct / 100)); ; em = int(em * 0.95)) {   // 47.6% of the clock; SF Pro's capitals are 0.70 em
             if (fg) DeleteObject(fg);
             fg = MakeFont(gL.faceText, em, FW_NORMAL); lines.clear();
             for (auto& snt : sentences) {   // each sentence on its own line(s), wrapped by words

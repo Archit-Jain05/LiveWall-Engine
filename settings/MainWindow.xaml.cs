@@ -116,6 +116,7 @@ public partial class MainWindow : Window
         ClockFormat.SelectedIndex = Math.Clamp(Settings.Dw("ClockFormat", 0), 0, 2);
         Greeting.IsChecked = Settings.Dw("Greeting", 1) != 0;
         if (!GreetingName.IsKeyboardFocused) GreetingName.Text = Settings.Str("GreetingName");
+        GreetingSize.SelectedIndex = Math.Clamp(Settings.Dw("GreetingSize", 1), 0, 3);
         if (!GitHubUser.IsKeyboardFocused) GitHubUser.Text = Settings.Str("GitHubUser");
         AnalogFace.SelectedIndex = Math.Clamp(Settings.Dw("AnalogFace", 0), 0, 1);
         string city = Settings.Str("WeatherCity");
@@ -359,6 +360,15 @@ public partial class MainWindow : Window
         Settings.SetDw("Greeting", Greeting.IsChecked == true ? 1 : 0);
         RequestPreview(); RenderThumbs();
     }
+    void GreetingSize_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (loading || GreetingSize.SelectedIndex < 0) return;
+        Settings.SetDw("GreetingSize", GreetingSize.SelectedIndex);
+        RequestPreview(); RenderThumbs();
+    }
+    // Stage the name as it is typed: the Save bar only shows once something is staged, so a name that waited for
+    // the box to lose focus was lost by Ctrl+S, or by closing the window, while the cursor was still in it.
+    void GreetingName_TextChanged(object sender, TextChangedEventArgs e) { if (!loading) SaveGreetingName(); }
     void GreetingName_KeyDown(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) SaveGreetingName(); }
     void GreetingName_LostFocus(object sender, RoutedEventArgs e) => SaveGreetingName();
     void SaveGreetingName()
@@ -595,7 +605,7 @@ public partial class MainWindow : Window
     }
     // ---------------- save / discard ----------------
     void Save_Click(object sender, RoutedEventArgs e) => SaveNow();
-    void SaveNow() { if (!Settings.HasChanges) return; Settings.Save(); LoadAll(); }
+    void SaveNow() { SaveGreetingName(); if (!Settings.HasChanges) return; Settings.Save(); LoadAll(); }
     void Discard_Click(object sender, RoutedEventArgs e)
     {
         Settings.Discard();
