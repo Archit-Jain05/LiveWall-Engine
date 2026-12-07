@@ -1219,7 +1219,7 @@ static void MirrorUserSettings(const std::wstring& sid) {
             RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_DWORD, &v, sizeof v);
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);   // not set: the default applies
     }
-    for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName"}) {
+    for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName", L"WeatherLat", L"WeatherLon", L"WeatherCity"}) {
         std::wstring v = RegStr(HKEY_USERS, uk, n);
         if (!v.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2));
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);
@@ -1292,7 +1292,7 @@ static void NowPlaying(std::wstring& song, std::wstring& artist) {
 }
 
 static void GatherInfo(LockInfo& in) {
-    std::wstring w = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"Weather"); if (w.empty()) w = gWeatherLocal;
+    std::wstring w = gWeatherLocal; if (w.empty()) w = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"Weather");   // --render: its own fresh reading
     if (swscanf(w.c_str(), L"%d,%d,%d,%d;%d,%d,%d;%d,%d,%d;%d,%d,%d;%d,%d,%d", &in.temp, &in.code, &in.hi, &in.lo,
                 &in.dCode[0], &in.dHi[0], &in.dLo[0], &in.dCode[1], &in.dHi[1], &in.dLo[1], &in.dCode[2], &in.dHi[2], &in.dLo[2],
                 &in.dCode[3], &in.dHi[3], &in.dLo[3]) == 16) in.wx = true;
@@ -1368,13 +1368,21 @@ static std::vector<double> JsonNums(const std::string& js, const char* key, size
     }
     return v;
 }
-static bool WeatherStale() {
-    std::wstring at = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherAt");
+// Where the weather is for: the place chosen in LiveWall Settings, else the Pulse desktop widgets' location.
+static bool WeatherPlace(std::wstring& lat, std::wstring& lon) {
+    lat = UserStr(L"WeatherLat", L""); lon = UserStr(L"WeatherLon", L"");
+    if (lat.empty() || lon.empty()) { lat = PulseStr(L"Lat"); lon = PulseStr(L"Lon"); }
+    for (const auto* v : {&lat, &lon}) for (wchar_t c : *v) if (!iswdigit(c) && c != L'.' && c != L'-') return false;   // numbers only go in the URL
+    return !lat.empty() && !lon.empty();
+}
+static bool WeatherStale() {   // older than 30 minutes, or for another place
+    std::wstring at = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherAt"), lat, lon;
+    if (WeatherPlace(lat, lon) && RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherFor") != lat + L"," + lon) return true;
     return gWeatherLocal.empty() && (at.empty() || time(nullptr) - _wtoi64(at.c_str()) > 1800);
 }
 static bool WeatherFetch() {
-    std::wstring lat = PulseStr(L"Lat"), lon = PulseStr(L"Lon");
-    if (lat.empty() || lon.empty()) return false;
+    std::wstring lat, lon;
+    if (!WeatherPlace(lat, lon)) return false;
     std::string js = HttpGet(L"api.open-meteo.com", L"/v1/forecast?latitude=" + lat + L"&longitude=" + lon +
         L"&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=5");
     size_t cur = js.find("\"current\":{"), day = js.find("\"daily\":{");
@@ -1386,7 +1394,11 @@ static bool WeatherFetch() {
     for (int i = 1; i < 5; i++) n += swprintf(buf + n, 256 - n, L";%d,%d,%d", int(dc[i]), int(lround(hi[i])), int(lround(lo[i])));
     std::wstring at = std::to_wstring(time(nullptr));
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"Weather", REG_SZ, buf, DWORD((wcslen(buf) + 1) * 2)) != ERROR_SUCCESS) gWeatherLocal = buf;
-    else RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherAt", REG_SZ, at.c_str(), DWORD((at.size() + 1) * 2));
+    else {
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherAt", REG_SZ, at.c_str(), DWORD((at.size() + 1) * 2));
+        const std::wstring place = lat + L"," + lon;
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"WeatherFor", REG_SZ, place.c_str(), DWORD((place.size() + 1) * 2));
+    }
     return true;
 }
 // ---------- GitHub: the last 13 weeks of public contributions (the profile's calendar page, as the Pulse card), 1 h ----------
@@ -2046,8 +2058,8 @@ static void DrawOverlay(Dib& out) {
         const long long d = sec / 86400, h = sec % 86400 / 3600, mi = sec % 3600 / 60;
         return d ? std::to_wstring(d) + L"d " + std::to_wstring(h) + L"h" : h ? std::to_wstring(h) + L"h " + std::to_wstring(mi) + L"m" : std::to_wstring(std::max(1LL, mi)) + L"m";
     };
-    std::wstring city;   // the Pulse weather card's place name
-    if (!gL.profile.empty()) {
+    std::wstring city = UserStr(L"WeatherCity", L"");   // the place chosen in LiveWall Settings, else the Pulse weather card's
+    if (city.empty() && !gL.profile.empty()) {
         wchar_t c[64] = L"";
         GetPrivateProfileStringW(L"Variables", L"City", L"", c, 64, (gL.profile + L"\\Documents\\Rainmeter\\Skins\\Pulse\\Weather\\Weather.ini").c_str());
         city = c;

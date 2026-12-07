@@ -118,6 +118,10 @@ public partial class MainWindow : Window
         if (!GreetingName.IsKeyboardFocused) GreetingName.Text = Settings.Str("GreetingName");
         if (!GitHubUser.IsKeyboardFocused) GitHubUser.Text = Settings.Str("GitHubUser");
         AnalogFace.SelectedIndex = Math.Clamp(Settings.Dw("AnalogFace", 0), 0, 1);
+        string city = Settings.Str("WeatherCity");
+        if (!WeatherPlace.IsKeyboardFocused) WeatherPlace.Text = city;
+        WeatherNote.Text = city.Length > 0 ? $"Weather for {city}. Type another city and press Find, or clear it."
+                                           : "Type your city and press Find. Without one, the desktop Pulse widgets' location is used, if there is one.";
         int every = Settings.Dw("ImageSlideMinutes" + ImageSuffix, 60);
         SlideEvery.SelectedItem = SlideEvery.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == every.ToString()) ?? SlideEvery.Items[2];
 
@@ -427,6 +431,40 @@ public partial class MainWindow : Window
         if (u == Settings.Str("GitHubUser")) return;
         if (u.Length == 0) Settings.Delete("GitHubUser"); else Settings.SetStr("GitHubUser", u);
         RequestPreview();
+    }
+
+    // ---------------- weather location: a city, found with Open-Meteo's place search (the weather's own source) ----------------
+    void WeatherPlace_KeyDown(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) WeatherFind_Click(sender, e); }
+    async void WeatherFind_Click(object sender, RoutedEventArgs e)
+    {
+        string q = WeatherPlace.Text.Trim();
+        if (q.Length == 0)   // cleared: back to the Pulse location
+        {
+            Settings.Delete("WeatherCity"); Settings.Delete("WeatherLat"); Settings.Delete("WeatherLon");
+            LoadAll(); RequestPreview(); return;
+        }
+        WeatherFind.IsEnabled = false; WeatherNote.Text = "Looking it up…";
+        try
+        {
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            string json = await http.GetStringAsync("https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&format=json&name=" + Uri.EscapeDataString(q));
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("results", out var res) || res.GetArrayLength() == 0)
+            { WeatherNote.Text = $"Couldn't find \"{q}\". Try the city's name in English, or add the country."; return; }
+            var p = res[0];
+            string name = p.GetProperty("name").GetString() ?? q;
+            string where = string.Join(", ", new[] { name, p.TryGetProperty("admin1", out var a1) ? a1.GetString() : null, p.TryGetProperty("country", out var co) ? co.GetString() : null }
+                                             .Where(v => !string.IsNullOrEmpty(v)));
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            Settings.SetStr("WeatherCity", name);
+            Settings.SetStr("WeatherLat", p.GetProperty("latitude").GetDouble().ToString("0.####", inv));
+            Settings.SetStr("WeatherLon", p.GetProperty("longitude").GetDouble().ToString("0.####", inv));
+            LoadAll();
+            WeatherNote.Text = $"Found {where}. Save to use it.";
+            RequestPreview();
+        }
+        catch (Exception ex) { WeatherNote.Text = "Couldn't look it up: " + ex.Message; }
+        finally { WeatherFind.IsEnabled = true; }
     }
 
     // ---------------- image widget: the pictures added here, each framed in its square ----------------

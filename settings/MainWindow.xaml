@@ -428,6 +428,20 @@
                         </DockPanel>
                     </Border>
 
+                    <TextBlock Text="Weather" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel>
+                            <TextBlock Style="{StaticResource RowIcon}" Text="&#xE753;" />
+                            <Button x:Name="WeatherFind" DockPanel.Dock="Right" Content="Find" Click="WeatherFind_Click" Margin="8,0,0,0" VerticalAlignment="Center" />
+                            <TextBox x:Name="WeatherPlace" DockPanel.Dock="Right" Width="220" VerticalAlignment="Center" KeyDown="WeatherPlace_KeyDown"
+                                     AutomationProperties.Name="City" />
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Location" />
+                                <TextBlock x:Name="WeatherNote" Style="{StaticResource RowNote}" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
                     <TextBlock Text="Analog clock" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
                         <DockPanel>
