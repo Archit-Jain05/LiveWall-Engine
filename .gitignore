@@ -6,3 +6,6 @@
 app/
 settings/bin/
 settings/obj/
+
+# installer: staged files and the built setup (attached to GitHub releases, not committed)
+dist/
