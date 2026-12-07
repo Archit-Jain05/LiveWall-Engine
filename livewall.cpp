@@ -1063,6 +1063,7 @@ struct Lock {
     bool preview = false, pob = false, shown = true, displayOff = false, signin = false, fading = false, fadeIn = false;
     bool swapping = false; DWORD swapStart = 0; std::vector<uint8_t> lg0, lgPrev;   // waiting for LogonUI's password screen
     DWORD inputAt = 0, startTick = 0, fadeAt = 0;
+    std::wstring mask;            // the building mask's file
     std::vector<uint8_t> depth;   // building mask at screen size (255 = in front of the clock); empty = no depth effect
     int todayX = 0, todayY = 0;   // calendar: centre of today's circle (set while laying out the text)
     COLORREF tint = RGB(60, 80, 120); double tintL = 0.3;
@@ -1112,8 +1113,18 @@ static COLORREF Tone(double L, double s0, double s1) {
     return RGB(int((rr + m) * 255 + 0.5), int((gg + m) * 255 + 0.5), int((bb + m) * 255 + 0.5));
 }
 
-static HFONT MakeFont(const std::wstring& face, int px, int weight) {
+static bool FontExists(const wchar_t* face);
+static HFONT MakeFont(std::wstring face, int px, int weight) {
+    static const bool fluent = FontExists(L"Segoe Fluent Icons");   // Windows 11; Windows 10 has the same glyphs in MDL2 Assets
+    if (!fluent && face == L"Segoe Fluent Icons") face = L"Segoe MDL2 Assets";
     return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face.c_str());
+}
+// The height of the selected font's capitals and digits, from the H itself: otmsCapEmHeight is only right for some
+// fonts (SF Pro 705 of 1000, true; the Segoe fonts report 500 but are 700, which made the clock too tall and cut it off).
+static int CapHeight(HDC dc) {
+    GLYPHMETRICS gm; MAT2 id{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    if (GetGlyphOutlineW(dc, L'H', GGO_METRICS, &gm, 0, nullptr, &id) != GDI_ERROR && gm.gmptGlyphOrigin.y > 0) return gm.gmptGlyphOrigin.y;
+    TEXTMETRICW tm{}; GetTextMetricsW(dc, &tm); return int((tm.tmHeight - tm.tmInternalLeading) * 0.7);
 }
 static void Text(HDC dc, HFONT f, int x, int y, int w, int h, const wchar_t* s, UINT align) {
     HGDIOBJ o = SelectObject(dc, f);
@@ -1764,8 +1775,7 @@ static void DrawOverlay(Dib& out) {
             int x = t.x, y = t.y; UINT al = t.align;
             if (al == BOX) {   // centre the actual ink on (x, y): one glyph by its black box, digits by width + cap height
                 SIZE z; GetTextExtentPoint32W(m.dc, t.s.c_str(), int(t.s.size()), &z);
-                OUTLINETEXTMETRICW otm{}; otm.otmSize = sizeof otm; GetOutlineTextMetricsW(m.dc, sizeof otm, &otm);
-                x = t.x - z.cx / 2; y = t.y + int(otm.otmsCapEmHeight) / 2;
+                x = t.x - z.cx / 2; y = t.y + CapHeight(m.dc) / 2;
                 GLYPHMETRICS gm; MAT2 id{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
                 if (t.s.size() == 1 && GetGlyphOutlineW(m.dc, t.s[0], GGO_METRICS, &gm, 0, nullptr, &id) != GDI_ERROR) {
                     x = t.x - gm.gmptGlyphOrigin.x - int(gm.gmBlackBoxX) / 2;
@@ -1784,18 +1794,34 @@ static void DrawOverlay(Dib& out) {
     };
 
     // ---------- the big clock: one of the tray's styles, cut by the buildings (depth effect) ----------
-    const ClockLook& LK = kLooks[ClockStyle()];
-    int clockX = 0;   // left edge of the digits (left-aligned style: its date sits above them)
+    ClockLook LK = kLooks[ClockStyle()];   // a copy: cap shrinks when the clock wouldn't fit
+    int clockX = 0, clockCx = W / 2;   // left edge of the digits (left-aligned style); the middle of the others, their date and greeting
+    double minX = 1e9, maxX = 0, minY = 1e9;   // the widgets' extent
+    for (auto& p : lay) { minX = std::min(minX, p.x); maxX = std::max(maxX, p.x + p.w); minY = std::min(minY, p.y); }
+    const double leftStart = side != 0 || !groups ? 110 : margin + span + 76;   // the left-aligned style: clear of the widgets
     {
-        const int top = K(LK.top + shiftY), capH = K(LK.cap);
         HFONT probe = MakeFont(gL.faceBold, 1000, LK.weight);
         HGDIOBJ o = SelectObject(m.dc, probe);
-        OUTLINETEXTMETRICW otm{}; otm.otmSize = sizeof otm;
-        UINT cap = GetOutlineTextMetricsW(m.dc, sizeof otm, &otm) && otm.otmsCapEmHeight ? otm.otmsCapEmHeight : 700;
+        const int cap = std::max(1, CapHeight(m.dc)); int adv = 0;
+        for (wchar_t c = L'0'; c <= L'9'; c++) { SIZE z{}; GetTextExtentPoint32W(m.dc, &c, 1, &z); adv = std::max(adv, int(z.cx)); }
         TEXTMETRICW tm; GetTextMetricsW(m.dc, &tm);
         SelectObject(m.dc, o); DeleteObject(probe);
+        {   // Room: screens differ in shape (16:9, 16:10, 3:2) and in widgets. The widest time (so it never changes size
+            // from minute to minute) stays in the middle of the screen if it clears the widgets there, else it moves to the
+            // middle of the free part, and gets smaller only if that isn't enough either.
+            const double wide = K(LK.cap) * (4.0 * adv / cap / LK.stretch + 2 * LK.track + 2 * std::max(LK.bold, LK.round) +
+                                             (LK.colon ? LK.dot + 2 * std::max(LK.track, 0.07) : 0.10));
+            const int l = side == 0 && !lay.empty() ? K(maxX + 24) : K(40), r = side == 1 && !lay.empty() ? K(minX - 24) : W - K(40);
+            double room = r - K(leftStart);
+            if (!LK.left) {
+                if (W / 2 - wide / 2 < l || W / 2 + wide / 2 > r) clockCx = (l + r) / 2;
+                room = r - l;
+            }
+            if (wide > room) LK.cap *= std::max(0.3, room / wide);
+        }
+        const int top = K(LK.top + shiftY), capH = K(LK.cap);
         const double natCap = capH / LK.stretch;   // the font's own cap height; the stretch makes up the rest
-        int em = int(natCap * 1000 / int(cap) + 0.5);
+        int em = int(natCap * 1000 / cap + 0.5);
         // GDI text at this size has rough edges: take the glyph OUTLINES instead (traced at 4x for sub-pixel
         // precision) and fill them with GDI+ anti-aliasing, so the digits are smooth and sharp
         const int SS = 4;
@@ -1810,7 +1836,7 @@ static void DrawOverlay(Dib& out) {
         o = SelectObject(m.dc, fc); SetTextAlign(m.dc, TA_LEFT | TA_BASELINE); SetTextCharacterExtra(m.dc, int(track * SS));
         SIZE sh{}, sm{}; GetTextExtentPoint32W(m.dc, hh, int(wcslen(hh)), &sh); GetTextExtentPoint32W(m.dc, mm, 2, &sm);
         float wh = sh.cx / float(SS) - track, wm = sm.cx / float(SS) - track;   // no tracking after the last digit
-        float x0 = LK.left ? float(K(side != 0 || !groups ? 110 : margin + span + 76)) : (W - (wh + colonGap + wm)) / 2;   // left style: clear of the widgets
+        float x0 = LK.left ? float(K(leftStart)) : clockCx - (wh + colonGap + wm) / 2;
         clockX = int(x0);
         std::wstring digs = std::wstring(hh) + mm; const int nH = int(wcslen(hh));
         std::vector<int> gx;   // left edge of each digit (4x units): which digit a path point belongs to
@@ -1873,7 +1899,7 @@ static void DrawOverlay(Dib& out) {
             SIZE za{}, zw{}, zt{};
             HGDIOBJ oo = SelectObject(m.dc, fd); GetTextExtentPoint32W(m.dc, a.c_str(), int(a.size()), &za); GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &zt);
             SelectObject(m.dc, fw); GetTextExtentPoint32W(m.dc, wx.c_str(), int(wx.size()), &zw);
-            int x = (W - (za.cx + (in.wx ? gap * 2 + zw.cx + K(6) + zt.cx : 0))) / 2;
+            int x = clockCx - (za.cx + (in.wx ? gap * 2 + zw.cx + K(6) + zt.cx : 0)) / 2;
             SetTextAlign(m.dc, TA_LEFT | TA_BASELINE);
             SelectObject(m.dc, fd); TextOutW(m.dc, x, by, a.c_str(), int(a.size()));
             if (in.wx) {
@@ -1929,7 +1955,7 @@ static void DrawOverlay(Dib& out) {
     // ---------- header: lock + short date (styles with their own date place it themselves) ----------
     wchar_t ds[48]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd MMM d", ds, 48, nullptr);
     Tx(F(17, FW_NORMAL, L"Segoe Fluent Icons"), L"\xE72E", W / 2, K(44), BOX);
-    if (!LK.left && !LK.dateBelow) Tx(F(20, FW_BOLD), ds, W / 2, K(91 + shiftY), TA_CENTER);
+    if (!LK.left && !LK.dateBelow) Tx(F(20, FW_BOLD), ds, clockCx, K(91 + shiftY), TA_CENTER);
     if (LK.left) {
         wchar_t dl[64]; GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd d MMMM", dl, 64, nullptr); _wcsupr(dl);
         Tx(F(16, FW_BOLD), dl, clockX + K(4), K(LK.top + LK.cap + 34 + shiftY), TA_LEFT);   // under the digits
@@ -1957,11 +1983,9 @@ static void DrawOverlay(Dib& out) {
         }
         // Large: its letters up to 56% of the clock's height, a sentence to a line, as big as the room allows: from
         // the clock (left-aligned style) or the middle (the others) to the widgets, and down to a band at the bottom.
-        double minX = 1e9, maxX = 0, minY = 1e9;
-        for (auto& p : lay) { minX = std::min(minX, p.x); maxX = std::max(maxX, p.x + p.w); minY = std::min(minY, p.y); }
         const int rightLim = lay.empty() || side != 1 ? W - K(60) : K(minX - 50), leftLim = lay.empty() || side != 0 ? K(60) : K(maxX + 50);
-        const int gx = LK.left ? clockX + K(4) : W / 2;
-        const int availW = LK.left ? rightLim - gx : 2 * std::min(W / 2 - leftLim, rightLim - W / 2);
+        const int gx = LK.left ? clockX + K(4) : clockCx;
+        const int availW = LK.left ? rightLim - gx : 2 * std::min(clockCx - leftLim, rightLim - clockCx);
         const int gTop = LK.left ? K(LK.top + LK.cap + 34 + shiftY) + K(26) : LK.dateBelow ? K(LK.top + shiftY) + K(LK.cap) + K(58 + 26) : K(LK.top + LK.cap + shiftY) + K(36);
         const int gBottom = !lay.empty() && side == 3 ? K(minY - 30) : H - K(40);
         std::vector<std::wstring> sentences;   // "Late one tonight, Archit." | "Go easy on yourself."
@@ -2624,8 +2648,20 @@ static void StillLayer(HWND h, RECT m, Gdiplus::Bitmap* still) {
     POINT pt{m.left, m.top}, zero{0, 0}; SIZE sz{d.w, d.h}; BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(h, nullptr, &pt, &sz, d.dc, &zero, 0, &bf, ULW_ALPHA);
 }
+// The resolution or the main monitor changed (perhaps while parked): both windows, the still, the mask and the video
+// take the new size. Physical pixels throughout, so Windows' display scaling (100%, 125%, ...) changes nothing.
+static void FitScreen() {
+    RECT m = PrimaryRect(); if (IsRectEmpty(&m) || EqualRect(&m, &gL.mon)) return;
+    Log(L"lock: screen is now %ldx%ld (was %ldx%ld)", m.right - m.left, m.bottom - m.top, gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
+    gL.mon = m;
+    for (HWND w : {gL.video, gL.over}) SetWindowPos(w, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    LoadDepth(gL.mask, m.right - m.left, m.bottom - m.top);
+    if (!gL.preview) StillLayer(gL.video, m, gL.player.poster);
+    gL.player.Fit();
+}
 static Dib* gOverlay;   // the clock and widgets as last drawn, kept only while the lock screen is up (the fade starts from it)
 static void RenderOverlay() {
+    FitScreen();
     const int w = gL.mon.right - gL.mon.left, h = gL.mon.bottom - gL.mon.top;
     if (!gL.shown) {   // parked all day: draw, hand it to the window, keep nothing
         delete gOverlay; gOverlay = nullptr;
@@ -2768,6 +2804,7 @@ static void ArmMinute(HWND h) {
 static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
+    case WM_DISPLAYCHANGE: if (h == gL.video && IsWindowVisible(gL.over) && !gL.fading && !gL.signin) RenderOverlay(); return 0;
     case WM_PAINT: if (h == gL.video) gL.player.Paint(h); else { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); } return 0;
     case WM_TIMER:
         if (w == T_SWAP) {   // waiting for LogonUI's password screen (key pressed on the curtain)
@@ -2853,6 +2890,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // SF Pro if the user has it. Per-user fonts are invisible to SYSTEM, so load them privately then.
 static void SetupFonts(const std::wstring& profile) {
+    if (getenv("LW_NOSF")) return;   // --render tests: a PC without SF Pro
     if (!FontExists(L"SF Pro Display") && !profile.empty()) {
         std::wstring dir = profile + L"\\AppData\\Local\\Microsoft\\Windows\\Fonts\\";
         WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((dir + L"SFPRODISPLAY*.OTF").c_str(), &fd);
@@ -2865,7 +2903,7 @@ static void SetupFonts(const std::wstring& profile) {
     if (FontExists(L"SF Pro Display")) {
         gL.faceBold = L"SF Pro Display"; gL.fwBold = FW_BOLD; gL.faceText = L"SF Pro Display";
         gL.faceSemi = L"SF Pro Display"; gL.fwSemi = FW_MEDIUM;
-    }
+    } else if (!FontExists(L"Segoe UI Variable Display")) gL.faceBold = gL.faceText = gL.faceSemi = L"Segoe UI";   // Windows 10
 }
 
 // The service sets this when the session locks; a standby overlay (started while unlocked) waits on it.
@@ -2912,7 +2950,7 @@ static int RunLock(HINSTANCE hi, const std::wstring& videoPath, bool pob, const 
     // video: dropping an owner to non-topmost drags its owned windows down too, and the fade layer must stay above LogonUI
     RegisterPowerSettingNotification(gL.video, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     RegisterPowerSettingNotification(gL.video, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
-    if (frame != L"-") { gL.player.SetPoster(frame); LoadDepth(MaskFor(frame), m.right - m.left, m.bottom - m.top); SceneTint(gL.player.poster); }   // still + building mask + clock tint
+    if (frame != L"-") { gL.player.SetPoster(frame); gL.mask = MaskFor(frame); LoadDepth(gL.mask, m.right - m.left, m.bottom - m.top); SceneTint(gL.player.poster); }   // still + building mask + clock tint
     if (!preview) StillLayer(gL.video, m, gL.player.poster);
     if (!standby) ShowWindow(gL.video, SW_SHOWNOACTIVATE);   // standby stays hidden: UAC prompts use this desktop too
     if (preview) SetForegroundWindow(gL.video);
@@ -3418,7 +3456,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     } else if (a1 == L"--render" && argc >= 4) {   // diagnostics: livewall --render <frame.jpg> <out.png> [mask.png]
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         SetupFonts(L"");
-        RECT m = PrimaryRect(); Dib out(m.right - m.left, m.bottom - m.top);
+        RECT m = PrimaryRect(); if (const char* z = getenv("LW_SIZE")) { m = {}; sscanf(z, "%ldx%ld", &m.right, &m.bottom); }   // tests: another screen
+        Dib out(m.right - m.left, m.bottom - m.top);
         LoadDepth(argc > 4 ? argv[4] : MaskFor(argv[2]), out.w, out.h);
         if (WeatherStale()) WeatherFetch();
         GitHubFetch();
