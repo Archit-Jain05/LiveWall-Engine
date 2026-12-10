@@ -31,7 +31,7 @@ Uninstalling removes the service and gives the lock screen back to Windows.
     - Countdown: the days to your event, with its name, date and an icon you pick.
     - Homelab: your home server's memory, apps, temperature, storage, last backup and newest alert.
     - Up to four picture widgets, each a single picture or a slideshow.
-  - **Colours**: colourful, black and white, or one colour. The widget background is black, matched to the wallpaper, or any colour.
+  - **Colours**: colourful, black and white, or one colour. The widget background is black, matched to the wallpaper, or any colour, and so is their border (or each widget's own colour).
 - **LiveWall Settings**: one window for all of it. A small tray icon has the quick actions.
 
 Some widgets need data from outside LiveWall:
