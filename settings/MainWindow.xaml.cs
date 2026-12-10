@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -40,6 +41,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        CountdownIcons.ItemsSource = EventIcons;
         Directory.CreateDirectory(previewDir);
         previewDelay.Tick += (_, _) => { previewDelay.Stop(); RenderPreview(); };
         stillWatch.Tick += (_, _) => { if (Settings.LockStill != lastStill) { RequestPreview(); RenderThumbs(); } };
@@ -121,6 +123,10 @@ public partial class MainWindow : Window
         if (!HomelabUrl.IsKeyboardFocused) HomelabUrl.Text = Settings.Str("HomelabUrl");
         if (!HomelabKey.IsKeyboardFocused && HomelabKey.Password != Settings.Str("HomelabKey")) HomelabKey.Password = Settings.Str("HomelabKey");
         AnalogFace.SelectedIndex = Math.Clamp(Settings.Dw("AnalogFace", 0), 0, 1);
+        if (!CountdownName.IsKeyboardFocused) CountdownName.Text = Settings.Str("CountdownName");
+        CountdownDate.SelectedDate = DateTime.TryParseExact(Settings.Str("CountdownDate"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime when) ? when : null;
+        int icon = Settings.Dw("CountdownIcon", EventIcons[0].Code);
+        CountdownIcons.SelectedItem = EventIcons.FirstOrDefault(i => i.Code == icon) ?? EventIcons[0];
         string city = Settings.Str("WeatherCity");
         if (!WeatherPlace.IsKeyboardFocused) WeatherPlace.Text = city;
         WeatherNote.Text = city.Length > 0 ? $"Weather for {city}. Type another city and press Find, or clear it."
@@ -463,6 +469,43 @@ public partial class MainWindow : Window
         if (url != Settings.Str("HomelabUrl")) { if (url.Length == 0) Settings.Delete("HomelabUrl"); else Settings.SetStr("HomelabUrl", url); HomelabUrl.Text = url; changed = true; }
         if (key != Settings.Str("HomelabKey")) { if (key.Length == 0) Settings.Delete("HomelabKey"); else Settings.SetStr("HomelabKey", key); changed = true; }
         if (changed) RequestPreview();
+    }
+
+    // ---------------- countdown: an event's name, date and icon (the date it was set fills the widget's ring) ----------------
+    public record EventIcon(int Code, string Label)
+    {
+        public string Glyph => char.ConvertFromUtf32(Code);
+        public override string ToString() => Label;   // what a screen reader says for it
+    }
+    static readonly EventIcon[] EventIcons =   // all in Segoe Fluent Icons and Windows 10's Segoe MDL2 Assets
+    {
+        new(0xE787, "Event"), new(0xF133, "Birthday or gift"), new(0xE709, "Trip"), new(0xE7BE, "Exam or graduation"),
+        new(0xE821, "Work or deadline"), new(0xEB51, "Anniversary"), new(0xE716, "Meet-up"), new(0xEC4F, "Concert"),
+        new(0xE7FC, "Game"), new(0xE7C1, "Goal"), new(0xE80F, "Home"), new(0xE706, "Holiday"),
+        new(0xE95E, "Health"), new(0xE734, "Special day"), new(0xE804, "Road trip"), new(0xE945, "Launch"),
+    };
+    void CountdownName_TextChanged(object sender, TextChangedEventArgs e)   // staged as it's typed, like the greeting name
+    {
+        if (loading) return;
+        string n = CountdownName.Text.Trim();
+        if (n == Settings.Str("CountdownName")) return;
+        if (n.Length == 0) Settings.Delete("CountdownName"); else Settings.SetStr("CountdownName", n);
+        RequestPreview();
+    }
+    void CountdownDate_Changed(object? sender, SelectionChangedEventArgs e)
+    {
+        if (loading) return;
+        string d = CountdownDate.SelectedDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "";
+        if (d == Settings.Str("CountdownDate")) return;
+        if (d.Length == 0) { Settings.Delete("CountdownDate"); Settings.Delete("CountdownFrom"); }
+        else { Settings.SetStr("CountdownDate", d); Settings.SetStr("CountdownFrom", DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)); }
+        RequestPreview();
+    }
+    void CountdownIcon_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (loading || CountdownIcons.SelectedItem is not EventIcon i) return;
+        Settings.SetDw("CountdownIcon", i.Code);
+        RequestPreview();
     }
 
     // ---------------- weather location: a city, found with Open-Meteo's place search (the weather's own source) ----------------

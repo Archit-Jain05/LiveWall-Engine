@@ -1222,7 +1222,7 @@ static void MirrorUserSettings(const std::wstring& sid) {
     if (sid.empty() || !UserHiveLoaded(sid)) return;
     static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes", L"AnalogFace",
                                     L"ImageSlideMinutes2", L"ImageSlideMinutes3", L"ImageSlideMinutes4", L"WidgetRows", L"WidgetColorMode", L"WidgetColor",
-                                    L"ClockFormat", L"Greeting", L"GreetingSize", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor"};
+                                    L"ClockFormat", L"Greeting", L"GreetingSize", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor", L"CountdownIcon"};
     std::wstring uk = sid + L"\\Software\\LiveWall";
     for (auto n : names) {
         DWORD v = 0, sz = sizeof v;
@@ -1231,7 +1231,8 @@ static void MirrorUserSettings(const std::wstring& sid) {
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);   // not set: the default applies
     }
     // HomelabKey too: a read-only key to the same summary the lock screen already caches in HKLM
-    for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName", L"WeatherLat", L"WeatherLon", L"WeatherCity", L"HomelabUrl", L"HomelabKey"}) {
+    for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName", L"WeatherLat", L"WeatherLon", L"WeatherCity", L"HomelabUrl", L"HomelabKey",
+                   L"CountdownName", L"CountdownDate", L"CountdownFrom"}) {
         std::wstring v = RegStr(HKEY_USERS, uk, n);
         if (!v.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2));
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);
@@ -1747,8 +1748,8 @@ static void DrawOverlay(Dib& out) {
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
     // ---------- widget layout: the user's widgets in the user's order (LiveWall Settings). A column that runs out of
     // height continues in a second one beside it. Layout units (a 1080-tall screen). ----------
-    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_GITHUB, W_IMAGE, W_IMAGE2, W_IMAGE3, W_IMAGE4, W_QUOTE, W_HOMELAB, W_COUNT };
-    static const wchar_t* wNames[W_COUNT] = {L"calendar", L"weather", L"ai", L"music", L"battery", L"analog", L"github", L"image", L"image2", L"image3", L"image4", L"quote", L"homelab"};
+    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_GITHUB, W_IMAGE, W_IMAGE2, W_IMAGE3, W_IMAGE4, W_QUOTE, W_HOMELAB, W_COUNTDOWN, W_COUNT };
+    static const wchar_t* wNames[W_COUNT] = {L"calendar", L"weather", L"ai", L"music", L"battery", L"analog", L"github", L"image", L"image2", L"image3", L"image4", L"quote", L"homelab", L"countdown"};
     auto isImage = [](int id) { return id >= W_IMAGE && id <= W_IMAGE4; };
     struct Want { int id, cw, rh, rgb = -1; };   // a shown widget, its size in grid cells (columns x rows), its own colour (0xRRGGBB)
     std::vector<Want> order;           // first to last
@@ -1769,6 +1770,22 @@ static void DrawOverlay(Dib& out) {
     }
     const GitHubInfo gh = GitHubData();
     const HomelabInfo hl = HomelabData();
+    // Countdown (LiveWall Settings): the days to the user's event, its name and icon; the ring fills from the day it was set
+    struct { bool ok = false; std::wstring name; SYSTEMTIME when{}; long long days = 0; int pct = -1; wchar_t glyph = 0xE787; } cd;
+    {
+        auto dayNo = [](const std::wstring& s, SYSTEMTIME* out) -> long long {   // "yyyy-MM-dd" -> a day number, -1 if not a date
+            SYSTEMTIME d{}; FILETIME ft;
+            if (swscanf(s.c_str(), L"%4hu-%2hu-%2hu", &d.wYear, &d.wMonth, &d.wDay) != 3 || !SystemTimeToFileTime(&d, &ft)) return -1;
+            if (out) FileTimeToSystemTime(&ft, out);   // with its weekday
+            return (long long)((ULONGLONG(ft.dwHighDateTime) << 32 | ft.dwLowDateTime) / 864000000000ULL);
+        };
+        wchar_t today[16]; swprintf(today, 16, L"%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
+        const long long now = dayNo(today, nullptr), at = dayNo(UserStr(L"CountdownDate", L""), &cd.when), from = dayNo(UserStr(L"CountdownFrom", L""), nullptr);
+        cd.ok = at >= 0 && now >= 0; cd.days = at - now; cd.name = UserStr(L"CountdownName", L"");
+        if (cd.days <= 0) cd.pct = 100;
+        else if (from >= 0 && from < at) cd.pct = int(std::clamp((now - from) * 100 / (at - from), 0LL, 100LL));
+        const DWORD g = UserSetting(L"CountdownIcon", 0xE787); if (g >= 0xE700 && g <= 0xF8FF) cd.glyph = wchar_t(g);
+    }
     // Image widgets (up to four): each shows the pictures added for it in LiveWall Settings (framed, in slides\,
     // slides2\, ...): the first only, or in turn, one per interval of local time (ImageSlideMinutes<n>, the hour by
     // default; 0 = keep to the first). The first widget, before any were added: widget-image.png.
@@ -1804,6 +1821,7 @@ static void DrawOverlay(Dib& out) {
         case W_BATT: return !in.dev.empty();
         case W_GITHUB: return gh.ok;
         case W_HOMELAB: return hl.set;   // set up: shown, also while the server is down
+        case W_COUNTDOWN: return cd.ok;  // a date set
         case W_IMAGE: case W_IMAGE2: case W_IMAGE3: case W_IMAGE4: return !imgPaths[b - W_IMAGE].empty();
         }
         return true;
@@ -2451,6 +2469,47 @@ static void DrawOverlay(Dib& out) {
                     Tx(fa, Fit(fa, text, K((LW - 28) * f) - (when.empty() ? 0 : TW(fa, when) + K(8 * f))), DX(14), DM(230, 7.5), TA_LEFT, warn ? 3 : 1, pt.mode ? pt.rgb : amber);
                     if (!when.empty()) Tx(fa, when, DX(LW - 14), DM(230, 7.5), TA_RIGHT, 1);
                 }
+            }
+            break; }
+        case W_COUNTDOWN: {   // the user's event: its icon in a ring that fills from the day it was set to the day, the days
+                              // left large, the date. 1x1: the ring small beside the name; 2x1: large beside the text; 1x2, 2x2: above
+            const long long n = cd.days < 0 ? -cd.days : cd.days;
+            const std::wstring big = cd.days == 0 ? std::wstring(L"Today") : std::to_wstring(n);
+            const std::wstring unit = cd.days == 0 ? std::wstring(L"It's the day") : std::wstring(n == 1 ? L"day" : L"days") + (cd.days > 0 ? L" to go" : L" ago");
+            wchar_t ds[64] = L"";
+            GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &cd.when, cd.when.wYear == st.wYear ? L"ddd, d MMM" : L"ddd, d MMM yyyy", ds, 64, nullptr);
+            const std::wstring name = cd.name.empty() ? std::wstring(L"Countdown") : cd.name;
+            auto ring = [&](double x, double y, double r) {   // Pulse units
+                const float sw = float(std::max(3.5, r * 0.16) * f * k);
+                tracks.push_back({DX(x), DY(y), K(r * f), sw});
+                if (cd.pct >= 0) arc(accent, DX(x), DY(y), K(r * f), sw, cd.pct);
+                Tx(DP(r * 0.62, FW_NORMAL, ICO), std::wstring(1, cd.glyph), DX(x), DY(y), BOX);
+            };
+            auto bigFont = [&](double pt, double room) {   // the number (or "Today") as large as pt, smaller if it needs to be
+                HFONT fo = DP(pt, FW_BOLD);
+                while (pt > 10 && TW(fo, big) > K(room * f)) fo = DP(pt -= 1, FW_BOLD);
+                return fo;
+            };
+            HFONT fn = DP(8, FW_MEDIUM), fu = DP(7.5, FW_NORMAL), fd = DP(7.5, FW_MEDIUM);
+            if (wide && tall) {                                              // 2x2: name and date on top, the ring, the days under it
+                Tx(fn, Fit(fn, name, K((LW - 28) * f) - TW(fu, ds) - K(8 * f)), DX(14), DT(12, 8), TA_LEFT, 3, accent);
+                Tx(fu, ds, DX(LW - 14), DT(12.5, 7.5), TA_RIGHT, 1);
+                ring(LW / 2, 98, 60);
+                Tx(bigFont(30, LW - 28), big, DX(LW / 2), DY(201), TA_CENTER);
+                Tx(fu, unit, DX(LW / 2), DT(213, 7.5), TA_CENTER, 1);
+            } else if (!wide && !tall) {                                     // 1x1: the name across the top, the ring and the days under it
+                Tx(fn, Fit(fn, name, K((LW - 28) * f)), DX(14), DT(12, 8), TA_LEFT, 3, accent);
+                ring(29, 49, 15);
+                Tx(bigFont(22, LW - 14 - 52), big, DX(52), DY(59), TA_LEFT);
+                Tx(fu, unit, DX(14), DT(72, 7.5), TA_LEFT, 1);
+                Tx(fd, Fit(fd, ds, K((LW - 28) * f)), DX(14), DT(90, 7.5), TA_LEFT);
+            } else {                                                         // 2x1 (ring beside) and 1x2 (ring above): name, days, "to go", date
+                const double y0 = tall ? 120 : 0, room = wide ? LW - 14 - 120 : LW - 28;
+                if (wide) ring(LW - 62, 60, 46); else ring(LW / 2, 66, 44);
+                Tx(fn, Fit(fn, name, K(room * f)), DX(14), DT(y0 + 12, 8), TA_LEFT, 3, accent);
+                Tx(bigFont(22, room + 4), big, DX(11), DY(y0 + 26.9 + 1.27 * 22), TA_LEFT);
+                Tx(fu, unit, DX(14), DT(y0 + 66, 7.5), TA_LEFT, 1);
+                Tx(fd, Fit(fd, ds, K(room * f)), DX(14), DT(y0 + 88, 7.5), TA_LEFT);
             }
             break; }
         case W_MUSIC: {   // a white disc with a note, the song and the artist (Spotify)

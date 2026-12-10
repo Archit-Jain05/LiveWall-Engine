@@ -459,6 +459,56 @@
                         </StackPanel>
                     </Border>
 
+                    <TextBlock Text="Countdown" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <DockPanel>
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8EC;" />
+                                <TextBox x:Name="CountdownName" DockPanel.Dock="Right" Width="220" VerticalAlignment="Center" MaxLength="40"
+                                         TextChanged="CountdownName_TextChanged" AutomationProperties.Name="Event name" />
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Event" />
+                                    <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="Its name on the widget, like Goa trip or Exams. Turn on Countdown in the list above to show it." />
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel Margin="0,12,0,0">
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE787;" />
+                                <DatePicker x:Name="CountdownDate" DockPanel.Dock="Right" Width="220" VerticalAlignment="Center"
+                                            SelectedDateChanged="CountdownDate_Changed" AutomationProperties.Name="Event date" />
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Date" />
+                                    <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="The ring fills from the day you set it to the day itself. Afterwards the widget shows how long ago it was." />
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel Margin="0,12,0,0">
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE734;" VerticalAlignment="Top" Margin="2,2,18,0" />
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Icon" />
+                                    <ListBox x:Name="CountdownIcons" Margin="0,8,0,0" SelectionChanged="CountdownIcon_Changed" AutomationProperties.Name="Event icon"
+                                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" Background="Transparent" BorderThickness="0">
+                                        <ListBox.ItemsPanel>
+                                            <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                                        </ListBox.ItemsPanel>
+                                        <ListBox.ItemContainerStyle>
+                                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                                <Setter Property="Padding" Value="6" />
+                                                <Setter Property="Margin" Value="0,0,2,2" />
+                                                <Setter Property="MinWidth" Value="0" />
+                                                <Setter Property="MinHeight" Value="0" />
+                                            </Style>
+                                        </ListBox.ItemContainerStyle>
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding Glyph}" ToolTip="{Binding Label}" FontFamily="{StaticResource Icons}" FontSize="18"
+                                                           Width="24" Height="24" TextAlignment="Center" Padding="0,3,0,0" />
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </StackPanel>
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
+
                     <TextBlock Text="Weather" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
                         <DockPanel>
