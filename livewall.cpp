@@ -3562,7 +3562,23 @@ static DWORD WINAPI SvcHandler(DWORD ctrl, DWORD type, LPVOID data, LPVOID) {
 
 // The user picked another lock video in the tray: copy it in, make its still + depth mask and park a fresh overlay
 // right away, so the very next lock already shows it (the parked overlay can't read the user's file itself).
+static void UserSettingsChanged(const std::wstring& sid, const std::wstring& uk) {
+    MirrorUserSettings(sid);   // a setting changed: keep the boot copy current
+    if (RegDw(HKEY_USERS, uk, L"LockEnabled", 1) != RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1)) {   // live lock screen on/off
+        DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
+        if (sess != 0xFFFFFFFF && WTSQueryUserToken(sess, &ut)) { CloseHandle(ut); Log(L"svc: live lock screen switched %ls", RegDw(HKEY_USERS, uk, L"LockEnabled", 1) ? L"on" : L"off"); Launch(sess, true); }
+        return;
+    }
+    std::wstring src = RegStr(HKEY_USERS, uk, L"LockVideo", RegStr(HKEY_USERS, uk, L"Video"));
+    if (src.empty() || src == RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Source")) return;
+    DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
+    if (sess == 0xFFFFFFFF || !WTSQueryUserToken(sess, &ut)) return;
+    CloseHandle(ut);
+    Log(L"svc: lock video changed to %ls", src.c_str());
+    Launch(sess, true);
+}
 static DWORD WINAPI VideoWatch(LPVOID) {
+    bool changed = false;
     for (;;) {
         std::wstring sid = RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"UserSid"), uk = sid + L"\\Software\\LiveWall";
         HKEY k = nullptr;
@@ -3572,24 +3588,14 @@ static DWORD WINAPI VideoWatch(LPVOID) {
         }
         HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         RegNotifyChangeKeyValue(k, FALSE, REG_NOTIFY_CHANGE_LAST_SET, e, TRUE);
+        // Handled only once the next change is being watched for: LiveWall Settings' Save writes many values at once,
+        // and any written while this runs signal e again instead of being missed until some later change.
+        if (changed) { changed = false; UserSettingsChanged(sid, uk); }
         HANDLE hs[2] = {gStop, e};
         DWORD r = WaitForMultipleObjects(2, hs, FALSE, 600000);   // re-open now and then: another user may sign in
         RegCloseKey(k); CloseHandle(e);
         if (r == WAIT_OBJECT_0) return 0;
-        if (r != WAIT_OBJECT_0 + 1) continue;
-        MirrorUserSettings(sid);   // a tray setting changed: keep the boot copy current
-        if (RegDw(HKEY_USERS, uk, L"LockEnabled", 1) != RegDw(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Enabled", 1)) {   // live lock screen on/off
-            DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
-            if (sess != 0xFFFFFFFF && WTSQueryUserToken(sess, &ut)) { CloseHandle(ut); Log(L"svc: live lock screen switched %ls", RegDw(HKEY_USERS, uk, L"LockEnabled", 1) ? L"on" : L"off"); Launch(sess, true); }
-            continue;
-        }
-        std::wstring src = RegStr(HKEY_USERS, uk, L"LockVideo", RegStr(HKEY_USERS, uk, L"Video"));
-        if (src.empty() || src == RegStr(HKEY_LOCAL_MACHINE, HKLM_KEY, L"Source")) continue;
-        DWORD sess = WTSGetActiveConsoleSessionId(); HANDLE ut = nullptr;
-        if (sess == 0xFFFFFFFF || !WTSQueryUserToken(sess, &ut)) continue;
-        CloseHandle(ut);
-        Log(L"svc: lock video changed to %ls", src.c_str());
-        Launch(sess, true);
+        changed = r == WAIT_OBJECT_0 + 1;
     }
 }
 
