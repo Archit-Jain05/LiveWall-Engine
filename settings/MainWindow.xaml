@@ -437,6 +437,28 @@
                         </DockPanel>
                     </Border>
 
+                    <TextBlock Text="Homelab" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <DockPanel>
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE774;" />
+                                <TextBox x:Name="HomelabUrl" DockPanel.Dock="Right" Width="220" VerticalAlignment="Center" LostFocus="Homelab_LostFocus" KeyDown="Homelab_KeyDown" />
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Dashboard address" />
+                                    <TextBlock Style="{StaticResource RowNote}" Text="Your homelab dashboard: http://homelab on Tailscale, or its public https:// address." />
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel Margin="0,12,0,0">
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8D7;" />
+                                <PasswordBox x:Name="HomelabKey" DockPanel.Dock="Right" Width="220" VerticalAlignment="Center" LostFocus="Homelab_LostFocus" KeyDown="Homelab_KeyDown" />
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Widget key" />
+                                    <TextBlock x:Name="HomelabNote" Style="{StaticResource RowNote}" Text="Make one on the dashboard's Widgets page. It can only read the summary." />
+                                </StackPanel>
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
+
                     <TextBlock Text="Weather" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
                         <DockPanel>

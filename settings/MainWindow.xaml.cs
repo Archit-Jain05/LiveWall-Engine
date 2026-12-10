@@ -118,6 +118,8 @@ public partial class MainWindow : Window
         if (!GreetingName.IsKeyboardFocused) GreetingName.Text = Settings.Str("GreetingName");
         GreetingSize.SelectedIndex = Math.Clamp(Settings.Dw("GreetingSize", 1), 0, 3);
         if (!GitHubUser.IsKeyboardFocused) GitHubUser.Text = Settings.Str("GitHubUser");
+        if (!HomelabUrl.IsKeyboardFocused) HomelabUrl.Text = Settings.Str("HomelabUrl");
+        if (!HomelabKey.IsKeyboardFocused && HomelabKey.Password != Settings.Str("HomelabKey")) HomelabKey.Password = Settings.Str("HomelabKey");
         AnalogFace.SelectedIndex = Math.Clamp(Settings.Dw("AnalogFace", 0), 0, 1);
         string city = Settings.Str("WeatherCity");
         if (!WeatherPlace.IsKeyboardFocused) WeatherPlace.Text = city;
@@ -441,6 +443,26 @@ public partial class MainWindow : Window
         if (u == Settings.Str("GitHubUser")) return;
         if (u.Length == 0) Settings.Delete("GitHubUser"); else Settings.SetStr("GitHubUser", u);
         RequestPreview();
+    }
+
+    // ---------------- homelab: the dashboard's address and a read-only widget key ----------------
+    void Homelab_KeyDown(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) SaveHomelab(); }
+    void Homelab_LostFocus(object sender, RoutedEventArgs e) => SaveHomelab();
+    void SaveHomelab()
+    {
+        string url = HomelabUrl.Text.Trim().TrimEnd('/'), key = HomelabKey.Password.Trim();
+        if (url.Length > 0 && !url.Contains("://")) url = "http://" + url;
+        // http on the tailnet or https on a public address; only a host name or address and an optional port (livewall.exe checks the same)
+        bool urlOk = url.Length == 0 || Regex.IsMatch(url, @"^https?://[A-Za-z0-9.-]+(:\d{1,5})?$");
+        bool keyOk = key.Length == 0 || Regex.IsMatch(key, @"^w\.[0-9]+\.[A-Za-z0-9_-]+$");
+        HomelabNote.Text = !urlOk ? "The address should look like http://homelab or https://dash.example.com."
+                         : !keyOk ? "That isn't a widget key: make one on the dashboard's Widgets page."
+                         : "Make one on the dashboard's Widgets page. It can only read the summary.";
+        if (!urlOk || !keyOk) return;
+        bool changed = false;
+        if (url != Settings.Str("HomelabUrl")) { if (url.Length == 0) Settings.Delete("HomelabUrl"); else Settings.SetStr("HomelabUrl", url); HomelabUrl.Text = url; changed = true; }
+        if (key != Settings.Str("HomelabKey")) { if (key.Length == 0) Settings.Delete("HomelabKey"); else Settings.SetStr("HomelabKey", key); changed = true; }
+        if (changed) RequestPreview();
     }
 
     // ---------------- weather location: a city, found with Open-Meteo's place search (the weather's own source) ----------------

@@ -1472,6 +1472,107 @@ static GitHubInfo GitHubData() {
     g.ok = true; return g;
 }
 
+// ---------- Homelab: the home server's summary from the homelab dashboard (read-only widget key), every 2 min ----------
+// HTTP inside the Tailscale network, or HTTPS on a public address (Cloudflare Tunnel, with a Bypass for /api/widget);
+// the key goes in an Authorization header.
+static std::wstring gHomelabLocal;
+struct HomelabInfo { bool set = false, have = false, down = false, nokey = false, ok = false;
+                     int appsUp = 0, appsTotal = 0, sessions = 0, freeMb = 0, totalMb = 0, usedPct = 0, tempC = 0, diskPct = 0, attention = 0;
+                     std::wstring status, backup, alert, uptime;
+                     std::vector<std::pair<std::wstring, std::wstring>> apps;   // name, state (running / unhealthy / stopped)
+                     std::vector<std::pair<std::wstring, std::wstring>> alerts; }; // text ("!" first: needs attention), how long ago
+static bool HomelabTarget(std::wstring& host, INTERNET_PORT& port, std::wstring& key, bool& secure) {   // "http(s)://name[:port]" and a key, checked
+    std::wstring url = UserStr(L"HomelabUrl", L""); key = UserStr(L"HomelabKey", L"");
+    secure = url.rfind(L"https://", 0) == 0;
+    if (secure) url = url.substr(8); else if (url.rfind(L"http://", 0) == 0) url = url.substr(7);
+    while (!url.empty() && url.back() == L'/') url.pop_back();
+    size_t c = url.find(L':'); host = url.substr(0, c); port = secure ? 443 : 80;
+    if (c != std::wstring::npos) { port = INTERNET_PORT(_wtoi(url.c_str() + c + 1)); if (!port) return false; }
+    for (wchar_t ch : host) if (!iswalnum(ch) && ch != L'.' && ch != L'-') return false;   // a host name or address, nothing else
+    for (wchar_t ch : key) if (!iswalnum(ch) && ch != L'.' && ch != L'_' && ch != L'-') return false;
+    return !host.empty() && !key.empty();
+}
+static std::string HttpGetPlain(const std::wstring& host, INTERNET_PORT port, bool secure, const std::wstring& path, const std::wstring& header, bool& reached) {
+    std::string body; reached = false;
+    HINTERNET s = WinHttpOpen(L"LiveWall", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return body;
+    WinHttpSetTimeouts(s, 5000, 5000, 5000, 8000);
+    if (HINTERNET c = WinHttpConnect(s, host.c_str(), port, 0)) {
+        if (HINTERNET r = WinHttpOpenRequest(c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0)) {
+            if (WinHttpSendRequest(r, header.c_str(), DWORD(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr)) {
+                reached = true;
+                char buf[8192]; DWORD n = 0;
+                while (WinHttpReadData(r, buf, sizeof buf, &n) && n) body.append(buf, n);
+            }
+            WinHttpCloseHandle(r);
+        }
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return body;
+}
+static std::wstring JsonText(const std::string& js, const char* key) {   // "key":"text" (simple escapes), as UTF-16; '|' kept out
+    size_t p = JsonKey(js, key, 0); std::string v;
+    if (p == std::string::npos || js[p] != '"') return L"";
+    for (p++; p < js.size() && js[p] != '"'; p++) {
+        if (js[p] == '\\' && p + 1 < js.size()) { p++; if (js[p] == 'u') { p += 4; v += '?'; continue; } }
+        v += js[p] == '|' ? '/' : js[p];
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, v.data(), int(v.size()), nullptr, 0);
+    std::wstring w(size_t(n), L' '); MultiByteToWideChar(CP_UTF8, 0, v.data(), int(v.size()), w.data(), n);
+    return w;
+}
+static bool HomelabStale() {
+    std::wstring at = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"HomelabAt");
+    return gHomelabLocal.empty() && (at.empty() || time(nullptr) - _wtoi64(at.c_str()) > 120);
+}
+static bool HomelabFetch() {
+    std::wstring host, key; INTERNET_PORT port; bool secure;
+    if (!HomelabTarget(host, port, key, secure)) return false;
+    bool reached; std::string js = HttpGetPlain(host, port, secure, L"/api/widget", L"Authorization: Bearer " + key, reached);
+    std::wstring v;
+    if (!reached) v = L"down";                                          // no answer: the Pi, Tailscale or the dashboard is down
+    else if (js.find("\"status\":") == std::string::npos) v = L"nokey"; // an answer, but not the summary: the key is wrong or expired
+    else {
+        auto num = [&](const char* k) { auto n = JsonNums(js, k, 0); return std::to_wstring(n.empty() ? 0 : int(lround(n[0]))); };
+        const bool ok = js.find("\"ok\":true") != std::string::npos;
+        v = L"ok|" + JsonText(js, "status") + L"|" + (ok ? L"1" : L"0") + L"|" + num("appsUp") + L"|" + num("appsTotal") + L"|" + num("sessions") +
+            L"|" + num("freeMb") + L"|" + num("totalMb") + L"|" + num("usedPct") + L"|" + num("tempC") + L"|" + num("diskUsedPct") +
+            L"|" + JsonText(js, "backupAgo") + L"|" + num("attention") + L"|" + JsonText(js, "alert") +
+            L"|" + JsonText(js, "uptime") + L"|" + JsonText(js, "apps") + L"|" + JsonText(js, "alerts");
+    }
+    if (v != L"ok" && v.rfind(L"ok|", 0) != 0) Log(L"homelab: %ls", v.c_str());
+    std::wstring at = std::to_wstring(time(nullptr));
+    if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"Homelab", REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2)) != ERROR_SUCCESS) gHomelabLocal = v;
+    else RegSetKeyValueW(HKEY_LOCAL_MACHINE, LW_HKLM, L"HomelabAt", REG_SZ, at.c_str(), DWORD((at.size() + 1) * 2));
+    return true;
+}
+static HomelabInfo HomelabData() {
+    HomelabInfo h; std::wstring host, key; INTERNET_PORT port; bool secure;
+    h.set = HomelabTarget(host, port, key, secure);
+    if (!h.set) return h;
+    std::wstring v = gHomelabLocal; if (v.empty()) v = RegStr(HKEY_LOCAL_MACHINE, LW_HKLM, L"Homelab");
+    if (v == L"down") { h.down = true; return h; }
+    if (v == L"nokey") { h.nokey = true; return h; }
+    std::vector<std::wstring> f;
+    for (size_t q = 0;;) { size_t c = v.find(L'|', q); f.push_back(v.substr(q, c == std::wstring::npos ? std::wstring::npos : c - q)); if (c == std::wstring::npos) break; q = c + 1; }
+    if (f.size() < 14 || f[0] != L"ok") return h;
+    h.have = true; h.status = f[1]; h.ok = f[2] == L"1"; h.appsUp = _wtoi(f[3].c_str()); h.appsTotal = _wtoi(f[4].c_str());
+    h.sessions = _wtoi(f[5].c_str()); h.freeMb = _wtoi(f[6].c_str()); h.totalMb = _wtoi(f[7].c_str()); h.usedPct = _wtoi(f[8].c_str());
+    h.tempC = _wtoi(f[9].c_str()); h.diskPct = _wtoi(f[10].c_str()); h.backup = f[11]; h.attention = _wtoi(f[12].c_str()); h.alert = f[13];
+    auto pairs = [](const std::wstring& list) {   // "a=b;c=d" -> {a, b}, {c, d}
+        std::vector<std::pair<std::wstring, std::wstring>> out;
+        for (size_t q = 0; q < list.size();) {
+            size_t e = list.find(L';', q); if (e == std::wstring::npos) e = list.size();
+            std::wstring it = list.substr(q, e - q); q = e + 1;
+            size_t eq = it.rfind(L'='); if (eq != std::wstring::npos) out.push_back({it.substr(0, eq), it.substr(eq + 1)});
+        }
+        return out;
+    };
+    if (f.size() >= 17) { h.uptime = f[14]; h.apps = pairs(f[15]); h.alerts = pairs(f[16]); }
+    return h;
+}
+
 static const wchar_t* WeatherGlyph(int code) {   // WMO code -> Segoe UI Symbol
     if (code == 0) return L"\x2600";                          // sun
     if (code <= 2) return L"\x26C5";                          // sun behind cloud
@@ -1643,8 +1744,8 @@ static void DrawOverlay(Dib& out) {
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
     // ---------- widget layout: the user's widgets in the user's order (LiveWall Settings). A column that runs out of
     // height continues in a second one beside it. Layout units (a 1080-tall screen). ----------
-    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_GITHUB, W_IMAGE, W_IMAGE2, W_IMAGE3, W_IMAGE4, W_QUOTE, W_COUNT };
-    static const wchar_t* wNames[W_COUNT] = {L"calendar", L"weather", L"ai", L"music", L"battery", L"analog", L"github", L"image", L"image2", L"image3", L"image4", L"quote"};
+    enum { W_CAL, W_WX, W_AI, W_MUSIC, W_BATT, W_ANALOG, W_GITHUB, W_IMAGE, W_IMAGE2, W_IMAGE3, W_IMAGE4, W_QUOTE, W_HOMELAB, W_COUNT };
+    static const wchar_t* wNames[W_COUNT] = {L"calendar", L"weather", L"ai", L"music", L"battery", L"analog", L"github", L"image", L"image2", L"image3", L"image4", L"quote", L"homelab"};
     auto isImage = [](int id) { return id >= W_IMAGE && id <= W_IMAGE4; };
     struct Want { int id, cw, rh, rgb = -1; };   // a shown widget, its size in grid cells (columns x rows), its own colour (0xRRGGBB)
     std::vector<Want> order;           // first to last
@@ -1664,6 +1765,7 @@ static void DrawOverlay(Dib& out) {
         }
     }
     const GitHubInfo gh = GitHubData();
+    const HomelabInfo hl = HomelabData();
     // Image widgets (up to four): each shows the pictures added for it in LiveWall Settings (framed, in slides\,
     // slides2\, ...): the first only, or in turn, one per interval of local time (ImageSlideMinutes<n>, the hour by
     // default; 0 = keep to the first). The first widget, before any were added: widget-image.png.
@@ -1698,6 +1800,7 @@ static void DrawOverlay(Dib& out) {
         case W_AI: return !in.ai.empty();
         case W_BATT: return !in.dev.empty();
         case W_GITHUB: return gh.ok;
+        case W_HOMELAB: return hl.set;   // set up: shown, also while the server is down
         case W_IMAGE: case W_IMAGE2: case W_IMAGE3: case W_IMAGE4: return !imgPaths[b - W_IMAGE].empty();
         }
         return true;
@@ -2273,7 +2376,81 @@ static void DrawOverlay(Dib& out) {
                     who(a, 35, c + 0.467 * 7.5, 7.5, DX(106) - DX(35) - TW(fv, v) - K(4 * f), 0, true);
                 }
             }
-            break; }        case W_MUSIC: {   // a white disc with a note, the song and the artist (Spotify)
+            break; }        case W_HOMELAB: {   // the home server: a state dot, memory in use as a Pulse ring and number, apps and temperature;
+                            // wider and taller sizes add sessions, disk, the last backup and the newest alert
+            const uint32_t green = 0x30D158, amber = 0xFFCC00, red = 0xFF453A;
+            const uint32_t dotRgb = pt.mode ? pt.rgb : hl.down ? red : (hl.nokey || !hl.have || !hl.ok || hl.attention) ? amber : green;
+            disc(dotRgb, DX(17), DY(18.6), std::max(2, K(2.6 * f)));
+            Tx(DP(8, FW_MEDIUM), L"Homelab", DX(23), DT(12, 8), TA_LEFT, 1);
+            if (wide && tall && hl.have && !hl.uptime.empty()) Tx(DP(7.5, FW_NORMAL), L"Up " + hl.uptime, DX(LW - 14), DT(12.5, 7.5), TA_RIGHT, 1);
+            const int pct = hl.have ? std::clamp(hl.usedPct, 0, 100) : 0;
+            auto usage = [&](int p) -> uint32_t {   // Pulse's ring colours: blue, yellow from 60 %, red towards 100
+                if (pt.mode) return pt.rgb;
+                if (p < 60) return 0x0A84FF;
+                const double t = std::clamp((p - 85) / 15.0, 0.0, 1.0);
+                return 0xFF0000u | uint32_t(204 + (69 - 204) * t) << 8 | uint32_t(58 * t);
+            };
+            const float rw = float(3.5 * f * k);
+            tracks.push_back({DX(93), DY(27), K(12 * f), rw});
+            if (hl.have) arc(usage(pct), DX(93), DY(27), K(12 * f), rw, pct);
+            Tx(DP(22, FW_BOLD), hl.have ? std::to_wstring(pct) + L"%" : std::wstring(L"\x2014"), DX(11), DT(26.9, 22), TA_LEFT);
+            const std::wstring detail = hl.down ? L"Server down" : hl.nokey ? L"Check the widget key" : !hl.have ? L"Connecting"
+                : std::to_wstring(hl.appsUp) + L"/" + std::to_wstring(hl.appsTotal) + L" apps  \x00B7  " + deg(hl.tempC);
+            HFONT fd = DP(7.5, FW_NORMAL);
+            Tx(fd, Fit(fd, detail, K(96 * f)), DX(14), DT(66, 7.5), TA_LEFT, 1);
+            HFONT fs = DP(7.5, FW_MEDIUM);
+            const std::wstring status = hl.have ? hl.status : hl.down ? L"No answer from the Pi" : hl.nokey ? L"Make a key on Widgets" : L"";
+            Tx(fs, Fit(fs, status, K(96 * f)), DX(14), DT(88, 7.5), TA_LEFT);
+            // more rows: label on the left, value on the right
+            struct RowV { std::wstring label, value; };
+            std::vector<RowV> rows;
+            if (hl.have) {
+                if (wide && !tall && !hl.uptime.empty()) rows.push_back({L"Uptime", hl.uptime});   // 2x1: no room in the header
+                else rows.push_back({L"Sessions", std::to_wstring(hl.sessions) + L" running"});
+                rows.push_back({L"Memory free", hl.freeMb >= 1000 ? std::to_wstring(hl.freeMb / 1024) + L"." + std::to_wstring(hl.freeMb % 1024 * 10 / 1024) + L" GB" : std::to_wstring(hl.freeMb) + L" MB"});
+                rows.push_back({L"Storage", std::to_wstring(hl.diskPct) + L"% used"});
+                rows.push_back({L"Backup", hl.backup});
+            }
+            HFONT fl = DP(7.5, FW_NORMAL), fv = DP(7.5, FW_MEDIUM);
+            if (wide && !tall) {                                             // 2x1: the rows in a second column
+                for (size_t i = 0; i < rows.size(); i++) {
+                    const double y = 22 + 22 * double(i);
+                    Tx(fl, rows[i].label, DX(132), DM(y, 7.5), TA_LEFT, 1);
+                    Tx(fv, Fit(fv, rows[i].value, K((LW - 14 - 175) * f)), DX(LW - 14), DM(y, 7.5), TA_RIGHT);
+                }
+            } else if (tall) {                                               // 1x2 and 2x2: each app and its state, then the newest alert
+                hairAt(112);
+                if (wide && hl.have) {                                       // 2x2: memory free, storage and the backup in the header's space
+                    Tx(fl, L"Storage " + std::to_wstring(hl.diskPct) + L"%", DX(LW - 14), DM(40, 7.5), TA_RIGHT, 1);
+                    Tx(fl, rows.size() > 1 ? L"Free " + rows[1].value : L"", DX(LW - 14), DM(58, 7.5), TA_RIGHT, 1);
+                    Tx(fl, L"Backup " + hl.backup, DX(LW - 14), DM(76, 7.5), TA_RIGHT, 1);
+                }
+                const size_t shown = std::min<size_t>(hl.apps.size(), 5);
+                for (size_t i = 0; i < shown; i++) {
+                    const auto& a = hl.apps[i]; const double y = 128 + 17 * double(i);
+                    const bool up = a.second == L"running", sick = a.second == L"unhealthy";
+                    disc(pt.mode ? pt.rgb : up ? green : sick ? amber : red, DX(17), DY(y), std::max(2, K(2.4 * f)));
+                    HFONT fn = DP(7.5, FW_MEDIUM);
+                    std::wstring state = a.second; if (!state.empty()) state[0] = towupper(state[0]);
+                    if (!wide && up) state.clear();   // 1x2: the green dot says running; the space goes to the name
+                    if (i == 4 && hl.apps.size() > 5) state = L"+" + std::to_wstring(hl.apps.size() - 4) + L" more";
+                    const int room = K((LW - 14 - 25) * f) - (state.empty() ? 0 : TW(fl, state) + K(6 * f));   // the name never meets the state
+                    Tx(fn, Fit(fn, a.first, room), DX(25), DM(y, 7.5), TA_LEFT);
+                    Tx(fl, state, DX(LW - 14), DM(y, 7.5), TA_RIGHT, up ? 1 : 3, sick ? amber : red);
+                }
+                if (hl.have) {
+                    hairAt(216);
+                    HFONT fa = DP(7.5, FW_NORMAL);
+                    const bool any = !hl.alerts.empty();
+                    std::wstring text = any ? hl.alerts[0].first : L"No alerts in the last 14 days";
+                    const bool warn = any && !text.empty() && text[0] == L'!'; if (warn) text = text.substr(1);
+                    const std::wstring when = any ? hl.alerts[0].second : L"";
+                    Tx(fa, Fit(fa, text, K((LW - 28) * f) - (when.empty() ? 0 : TW(fa, when) + K(8 * f))), DX(14), DM(230, 7.5), TA_LEFT, warn ? 3 : 1, amber);
+                    if (!when.empty()) Tx(fa, when, DX(LW - 14), DM(230, 7.5), TA_RIGHT, 1);
+                }
+            }
+            break; }
+        case W_MUSIC: {   // a white disc with a note, the song and the artist (Spotify)
             music = true;
             const bool playing = !in.song.empty();
             const std::wstring song = playing ? in.song : L"Not playing", artist = playing ? in.artist : L"Spotify";
@@ -2709,6 +2886,11 @@ static void WeatherRefresh() {
         CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
             if (GitHubFetch()) PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
             InterlockedExchange(&ghBusy, 0); return 0; }, nullptr, 0, nullptr));
+    static volatile LONG hlBusy;   // the home server, every 2 minutes
+    if (HomelabStale() && !InterlockedExchange(&hlBusy, 1))
+        CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+            if (HomelabFetch()) PostMessageW(gL.video, WM_APP_REDRAW, 0, 0);
+            InterlockedExchange(&hlBusy, 0); return 0; }, nullptr, 0, nullptr));
 }
 
 // Cross-fades between the curtain (video + clock above everything) and the sign-in screen. The overlay window takes a
@@ -3463,6 +3645,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         LoadDepth(argc > 4 ? argv[4] : MaskFor(argv[2]), out.w, out.h);
         if (WeatherStale()) WeatherFetch();
         GitHubFetch();
+        HomelabFetch();
         wchar_t prof[MAX_PATH]; ExpandEnvironmentStringsW(L"%USERPROFILE%", prof, MAX_PATH); gL.profile = prof;
         gAILocal = AiRowsFromCswap(RunCapture(nullptr, L"\"" + std::wstring(prof) + L"\\.local\\bin\\cswap.exe\" list --json"));
         Gdiplus::Bitmap bg(argv[2]); SceneTint(&bg);

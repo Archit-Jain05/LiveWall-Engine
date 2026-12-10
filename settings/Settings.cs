@@ -164,7 +164,7 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
     public System.Windows.Media.Brush? ColorBrush => color.Length == 6
         ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(Convert.ToByte(color[..2], 16), Convert.ToByte(color[2..4], 16), Convert.ToByte(color[4..], 16))) : null;
     /// <summary>Widgets with coloured parts (a colour can be picked for them).</summary>
-    public bool HasColour => Id is "calendar" or "ai" or "battery" or "github" or "analog" or "quote";
+    public bool HasColour => Id is "calendar" or "ai" or "battery" or "github" or "analog" or "quote" or "homelab";
     public bool IsImage => Id.StartsWith("image");
     public bool Removable => Id is "image2" or "image3" or "image4";
     bool showSwatch;
@@ -197,6 +197,7 @@ public class Widget : System.ComponentModel.INotifyPropertyChanged
         new() { Id = "image3",   Name = "Image 3",      Description = "More pictures, its own choice",             Glyph = "\uEB9F" },
         new() { Id = "image4",   Name = "Image 4",      Description = "More pictures, its own choice",             Glyph = "\uEB9F" },
         new() { Id = "music",    Name = "Now playing",  Description = "The Spotify track",                        Glyph = "" },
+        new() { Id = "homelab",  Name = "Homelab",      Description = "Your home server: uptime, apps and alerts", Glyph = "\uE774" },
     };
 
     /// <summary>WidgetOrder ("github:1:2x1,calendar:0:1x1,..."); before it existed, the tray's on/off bits (Widgets).</summary>
