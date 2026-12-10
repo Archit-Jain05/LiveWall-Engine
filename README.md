@@ -22,7 +22,8 @@ Uninstalling removes the service and gives the lock screen back to Windows.
 - **Desktop**: your video or picture behind the desktop icons. It pauses while it's covered and, if you want, on battery.
 - **Lock screen**:
   - **Video**: your video plays on the lock screen.
-  - **Clock and greeting**: four clock styles (in any colour, or matched to the wallpaper), and a greeting for the time of day.
+  - **Clock and greeting**: four clock styles (in any colour, or matched to the wallpaper), and a greeting for the time of day. Each can use any font you have installed.
+  - **Clock animation**: none, a split-flap flip when a digit changes, or digits drawn in by a pen when the lock screen comes up.
   - **Widgets**: in sizes 1×1, 2×1, 1×2 and 2×2. They go on the left, right, top or bottom, and you can reorder them:
     - Calendar, weather and battery.
     - Analog clock, with Classic and Sport faces.
