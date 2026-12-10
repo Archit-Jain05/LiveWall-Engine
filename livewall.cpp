@@ -1230,7 +1230,8 @@ static void MirrorUserSettings(const std::wstring& sid) {
             RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_DWORD, &v, sizeof v);
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);   // not set: the default applies
     }
-    for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName", L"WeatherLat", L"WeatherLon", L"WeatherCity"}) {
+    // HomelabKey too: a read-only key to the same summary the lock screen already caches in HKLM
+    for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName", L"WeatherLat", L"WeatherLon", L"WeatherCity", L"HomelabUrl", L"HomelabKey"}) {
         std::wstring v = RegStr(HKEY_USERS, uk, n);
         if (!v.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2));
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);
@@ -1570,6 +1571,8 @@ static HomelabInfo HomelabData() {
         return out;
     };
     if (f.size() >= 17) { h.uptime = f[14]; h.apps = pairs(f[15]); h.alerts = pairs(f[16]); }
+    // apps that aren't running first, so the five rows never hide one behind "+N more"
+    std::stable_partition(h.apps.begin(), h.apps.end(), [](const auto& a) { return a.second != L"running"; });
     return h;
 }
 
@@ -2428,12 +2431,12 @@ static void DrawOverlay(Dib& out) {
                 const size_t shown = std::min<size_t>(hl.apps.size(), 5);
                 for (size_t i = 0; i < shown; i++) {
                     const auto& a = hl.apps[i]; const double y = 128 + 17 * double(i);
+                    if (i == 4 && hl.apps.size() > 5) { Tx(fl, L"+" + std::to_wstring(hl.apps.size() - 4) + L" more", DX(25), DM(y, 7.5), TA_LEFT, 1); break; }
                     const bool up = a.second == L"running", sick = a.second == L"unhealthy";
                     disc(pt.mode ? pt.rgb : up ? green : sick ? amber : red, DX(17), DY(y), std::max(2, K(2.4 * f)));
                     HFONT fn = DP(7.5, FW_MEDIUM);
                     std::wstring state = a.second; if (!state.empty()) state[0] = towupper(state[0]);
                     if (!wide && up) state.clear();   // 1x2: the green dot says running; the space goes to the name
-                    if (i == 4 && hl.apps.size() > 5) state = L"+" + std::to_wstring(hl.apps.size() - 4) + L" more";
                     const int room = K((LW - 14 - 25) * f) - (state.empty() ? 0 : TW(fl, state) + K(6 * f));   // the name never meets the state
                     Tx(fn, Fit(fn, a.first, room), DX(25), DM(y, 7.5), TA_LEFT);
                     Tx(fl, state, DX(LW - 14), DM(y, 7.5), TA_RIGHT, up ? 1 : 3, sick ? amber : red);
