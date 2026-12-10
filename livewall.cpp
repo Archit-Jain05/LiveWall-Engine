@@ -2439,7 +2439,7 @@ static void DrawOverlay(Dib& out) {
                     if (!wide && up) state.clear();   // 1x2: the green dot says running; the space goes to the name
                     const int room = K((LW - 14 - 25) * f) - (state.empty() ? 0 : TW(fl, state) + K(6 * f));   // the name never meets the state
                     Tx(fn, Fit(fn, a.first, room), DX(25), DM(y, 7.5), TA_LEFT);
-                    Tx(fl, state, DX(LW - 14), DM(y, 7.5), TA_RIGHT, up ? 1 : 3, sick ? amber : red);
+                    Tx(fl, state, DX(LW - 14), DM(y, 7.5), TA_RIGHT, up ? 1 : 3, pt.mode ? pt.rgb : sick ? amber : red);
                 }
                 if (hl.have) {
                     hairAt(216);
@@ -2448,7 +2448,7 @@ static void DrawOverlay(Dib& out) {
                     std::wstring text = any ? hl.alerts[0].first : L"No alerts in the last 14 days";
                     const bool warn = any && !text.empty() && text[0] == L'!'; if (warn) text = text.substr(1);
                     const std::wstring when = any ? hl.alerts[0].second : L"";
-                    Tx(fa, Fit(fa, text, K((LW - 28) * f) - (when.empty() ? 0 : TW(fa, when) + K(8 * f))), DX(14), DM(230, 7.5), TA_LEFT, warn ? 3 : 1, amber);
+                    Tx(fa, Fit(fa, text, K((LW - 28) * f) - (when.empty() ? 0 : TW(fa, when) + K(8 * f))), DX(14), DM(230, 7.5), TA_LEFT, warn ? 3 : 1, pt.mode ? pt.rgb : amber);
                     if (!when.empty()) Tx(fa, when, DX(LW - 14), DM(230, 7.5), TA_RIGHT, 1);
                 }
             }
