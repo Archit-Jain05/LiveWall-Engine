@@ -28,6 +28,7 @@ Uninstalling removes the service and gives the lock screen back to Windows.
     - Analog clock, with Classic and Sport faces.
     - GitHub contributions, and AI limits.
     - A quote of the day.
+    - Homelab: your home server's memory, apps, temperature, storage, last backup and newest alert.
     - Up to four picture widgets, each a single picture or a slideshow.
   - **Colours**: colourful, black and white, or one colour. The widget background is black, matched to the wallpaper, or any colour.
 - **LiveWall Settings**: one window for all of it. A small tray icon has the quick actions.
@@ -38,6 +39,7 @@ Some widgets need data from outside LiveWall:
 - **GitHub**: enter your username. Only public contributions are shown.
 - **AI limits**: reads Claude usage from the `cswap` tool when it's installed. Without it, the widget stays hidden.
 - **Battery**: shows this PC's battery. Bluetooth devices appear when the Pulse desktop widgets' helper is running.
+- **Homelab**: in **Widgets → Homelab**, enter your homelab dashboard's address (`http://` on your Tailscale network, or a public `https://` one) and a widget key made on the dashboard's Widgets page. The key can only read the summary. The widget refreshes every 2 minutes while the lock screen is up.
 
 ## Antivirus
 
