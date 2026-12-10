@@ -113,6 +113,8 @@ public partial class MainWindow : Window
         int bg = Math.Clamp(Settings.Dw("WidgetBg", 0), 0, 2);
         new[] { BgBlack, BgAuto, BgCustom }[bg].IsChecked = true;
         BgSwatch.Background = new SolidColorBrush(FromRef(Settings.Dw("WidgetBgColor", 0x202020)));
+        new[] { BorderGrey, BorderWidget, BorderAuto, BorderCustom }[Math.Clamp(Settings.Dw("WidgetBorder", 0), 0, 3)].IsChecked = true;
+        BorderSwatch.Background = new SolidColorBrush(FromRef(Settings.Dw("WidgetBorderColor", 0xFF840A)));
         foreach (Widget w in widgets) w.ShowSwatch = cmode == 0 && w.HasColour;
         AddImageWidget.IsEnabled = Widget.NewImage(widgets) != null;
         ClockFormat.SelectedIndex = Math.Clamp(Settings.Dw("ClockFormat", 0), 0, 2);
@@ -312,6 +314,19 @@ public partial class MainWindow : Window
     {
         if (PickColour(Settings.Dw("WidgetBgColor", 0x202020)) is not int c) return;
         Settings.SetDw("WidgetBgColor", c); Settings.SetDw("WidgetBg", 2);
+        LoadAll(); RequestPreview();
+    }
+    // the widgets' border: thin grey (Pulse), each widget's colour, the wallpaper's, or one picked
+    void Border_Click(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        Settings.SetDw("WidgetBorder", Array.IndexOf(new[] { BorderGrey, BorderWidget, BorderAuto, BorderCustom }, sender));
+        RequestPreview();
+    }
+    void BorderPick_Click(object sender, RoutedEventArgs e)
+    {
+        if (PickColour(Settings.Dw("WidgetBorderColor", 0xFF840A)) is not int c) return;
+        Settings.SetDw("WidgetBorderColor", c); Settings.SetDw("WidgetBorder", 3);
         LoadAll(); RequestPreview();
     }
     void WidgetColor_Click(object sender, RoutedEventArgs e)

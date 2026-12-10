@@ -379,6 +379,21 @@
                             </StackPanel>
                         </StackPanel>
                     </Border>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Border" />
+                            <TextBlock Style="{StaticResource RowNote}" Text="Around every widget. The coloured ones are a little thicker." Margin="0,0,0,8" />
+                            <RadioButton x:Name="BorderGrey" GroupName="WBorder" Content="Thin grey, like the desktop widgets" Checked="Border_Click" Margin="0,2" />
+                            <RadioButton x:Name="BorderWidget" GroupName="WBorder" Content="Each widget's colour" Checked="Border_Click" Margin="0,2" />
+                            <RadioButton x:Name="BorderAuto" GroupName="WBorder" Content="Match the wallpaper" Checked="Border_Click" Margin="0,2" />
+                            <StackPanel Orientation="Horizontal" Margin="0,2">
+                                <RadioButton x:Name="BorderCustom" GroupName="WBorder" Content="Custom" Checked="Border_Click" VerticalAlignment="Center" />
+                                <Button Width="34" Height="26" Margin="14,0,0,0" Padding="3" Click="BorderPick_Click" ToolTip="Pick the colour">
+                                    <Border x:Name="BorderSwatch" CornerRadius="3" Width="24" Height="16" />
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
 
                     <TextBlock Text="Widgets and their order" Style="{StaticResource SectionTitle}" />
                     <TextBlock Text="Turn widgets on or off, pick each one's size (columns × rows), and drag them (or use the arrows) to set the order. They fill the grid two to a row, from the top." Style="{StaticResource RowNote}" Margin="2,-4,0,10" TextWrapping="Wrap" />

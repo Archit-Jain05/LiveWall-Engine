@@ -1222,7 +1222,8 @@ static void MirrorUserSettings(const std::wstring& sid) {
     if (sid.empty() || !UserHiveLoaded(sid)) return;
     static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes", L"AnalogFace",
                                     L"ImageSlideMinutes2", L"ImageSlideMinutes3", L"ImageSlideMinutes4", L"WidgetRows", L"WidgetColorMode", L"WidgetColor",
-                                    L"ClockFormat", L"Greeting", L"GreetingSize", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor", L"CountdownIcon"};
+                                    L"ClockFormat", L"Greeting", L"GreetingSize", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor", L"CountdownIcon",
+                                    L"WidgetBorder", L"WidgetBorderColor"};
     std::wstring uk = sid + L"\\Software\\LiveWall";
     for (auto n : names) {
         DWORD v = 0, sz = sizeof v;
@@ -2756,10 +2757,27 @@ static void DrawOverlay(Dib& out) {
             }
         }
     }
-    pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
-               Pen e(Color(255, 255, 255, 255), float(std::max(1.0, k)));
-               for (auto& pl : lay) { RectF r = cardOf(pl); r.Inflate(-0.5f, -0.5f); GraphicsPath p; Squircle(p, r, cardRadius); g.DrawPath(&e, &p); } },
-         70, 72, 78, 255);                                                                                  // its edge: Pulse's grey
+    // its edge: Pulse's grey, or a coloured border (LiveWall Settings): each widget's colour, the wallpaper's, or one picked
+    const DWORD border = UserSetting(L"WidgetBorder", 0);
+    auto edgeOf = [&](const Placed& pl) -> uint32_t {
+        COLORREF c;
+        switch (border) {
+        case 1:   // its colour: picked, or (colourful) the one it's drawn in
+            if (paintOf(pl).mode) return paintOf(pl).rgb;
+            return pl.id == W_ANALOG ? (aFace0() ? 0xFF4F00u : 0xFF9F0Au) : pl.id == W_BATT ? 0x34C759u : pl.id == W_GITHUB ? 0x39D353u : accentOf(pl);
+        case 2: c = Tone(0.62, 0.55, 0.85); break;
+        case 3: c = COLORREF(UserSetting(L"WidgetBorderColor", 0xFF840A)); break;
+        default: return 0x46484E;   // 70, 72, 78
+        }
+        return uint32_t(GetRValue(c)) << 16 | uint32_t(GetGValue(c)) << 8 | GetBValue(c);
+    };
+    const float edgeW = float(border ? std::max(1.5, 2 * k) : std::max(1.0, k));
+    std::map<uint32_t, std::vector<RectF>> edges;   // one pass per colour
+    for (auto& pl : lay) { RectF r = cardOf(pl); r.Inflate(-edgeW / 2, -edgeW / 2); edges[edgeOf(pl)].push_back(r); }
+    for (auto& [rgb, rects] : edges)
+        pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); Pen e(Color(255, 255, 255, 255), edgeW);
+                   for (auto& r : rects) { GraphicsPath p; Squircle(p, r, cardRadius); g.DrawPath(&e, &p); } },
+             R8(rgb), G8(rgb), B8(rgb), 255);
     if (analog) {
         pass([&] { Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); SolidBrush b(Color(255, 255, 255, 255));
                    g.FillEllipse(&b, acx - ar, acy - ar, 2 * ar, 2 * ar); }, 0, 0, 0, 228);                       // the face: black
