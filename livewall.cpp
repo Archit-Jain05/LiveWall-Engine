@@ -3019,7 +3019,7 @@ static Dib* gOverlay;   // the clock and widgets as last drawn, kept only while 
 // digits that change), a pen traces the digits' outlines and they fill in as it lifts.
 enum { T_ANIM = 16 };
 static struct ClockAnim {
-    int kind = 0; DWORD at = 0, ms = 0;
+    int kind = 0; DWORD ms = 0;
     RECT box{}; std::vector<RECT> cells;                               // where it plays; each animated digit's box
     std::vector<uint32_t> o, n, b;                                     // the box: old picture, new picture, no digits
     int hinge = 0;                                                     // flip: the fold, half-way down the digits
@@ -3028,6 +3028,9 @@ static struct ClockAnim {
     COLORREF col = 0; float penW = 2; std::unique_ptr<Dib> ink;        //   the pen: the clock's colour, width; what it drew
     bool depth = false;                                                //   behind the buildings, like the digits
     int pattern = 0; std::vector<int> figCell;                         //   DrawPattern; each outline's cell
+    // Its clock runs on frames actually shown: it starts at the first one, and a stall (the lock transition, the video
+    // loading at the lock) moves it on by one frame's time at most, so no part of it is skipped.
+    bool started = false; DWORD last = 0, played = 0, begun = 0; int frames = 0; double drawMs = 0;
 } gAnim;
 static std::vector<uint32_t> CutBox(const uint32_t* px, int W, const RECT& r, int y0 = 0) {   // rows of px start at y0
     std::vector<uint32_t> v; v.reserve(size_t(r.right - r.left) * (r.bottom - r.top));
@@ -3135,12 +3138,14 @@ static void AnimDraw(double t) {   // frame t (0..1) into the overlay picture
         // liquid: a wavy surface rising from the bottom (higher than the top at the end, so all of it is under)
         const double A = gClk.capH * 0.035 * (1 - 0.6 * e), lam = std::max(8.0, gClk.capH * 0.45), level0 = c.bottom - (chh + 2 * A) * e;
         const double outline = pat == LIQUID ? 0.55 * (1 - ease((u - 0.8) / 0.2)) : 1 - fill;   // how much of the pen shows
+        std::vector<double> surface;   // liquid: the surface's height in each column (the wave only changes across)
+        if (pat == LIQUID) for (int x = c.left; x < c.right; x++) surface.push_back(level0 + A * sin(x * 6.2832 / lam + u * 9));
         for (int y = c.top; y < c.bottom; y++) {
             uint32_t* row = d.px + size_t(y) * W;
             for (int x = c.left; x < c.right; x++) {
                 double m;
                 switch (pat) {
-                case LIQUID: m = std::clamp((y - (level0 + A * sin(x * 6.2832 / lam + u * 9))) / 3 + 0.5, 0.0, 1.0); break;
+                case LIQUID: m = std::clamp((y - surface[size_t(x - c.left)]) / 3 + 0.5, 0.0, 1.0); break;
                 case BRUSH: { const double s = (x - c.left) / cw * 0.8 + (y - c.top) / chh * 0.2, E = -0.15 + 1.3 * e; m = std::clamp((E - s) / 0.15, 0.0, 1.0); break; }
                 case DISSOLVE: m = std::clamp((e * 1.25 - grain(x, y)) / 0.25, 0.0, 1.0); break;
                 default: m = fill;
@@ -3177,7 +3182,7 @@ static void AnimBegin(int kind, bool fresh, const std::vector<uint32_t>& prev, c
     gAnim.kind = kind; gAnim.box = box; gAnim.cells = cells;
     gAnim.n = CutBox(d.px, W, box);
     gAnim.b = CutBox(gClk.base.data(), W, box, gClk.baseY0);
-    if (kind == 1) { gAnim.o = CutBox(prev.data(), W, box); gAnim.hinge = gClk.top + gClk.capH / 2; gAnim.ms = 600; }
+    if (kind == 1) { gAnim.o = CutBox(prev.data(), W, box); gAnim.hinge = gClk.top + gClk.capH / 2; gAnim.ms = 800; }
     else {
         gAnim.pattern = int(std::min<DWORD>(UserSetting(L"DrawPattern", 0), 5));
         for (size_t c = 0; c < which.size(); c++) for (auto& fg : gClk.figs[which[c]]) {   // cells are in digit order: left to right
@@ -3187,32 +3192,55 @@ static void AnimBegin(int kind, bool fresh, const std::vector<uint32_t>& prev, c
         }
         gAnim.col = gClk.col; gAnim.penW = std::max(1.5f, gClk.capH * 0.014f); gAnim.depth = DepthEnabled();
         gAnim.ink.reset(new Dib(box.right - box.left, box.bottom - box.top));
-        static const DWORD MS[6] = {1300, 1500, 1400, 1400, 900, 1000};   // trace, write, neon, liquid, brush, dissolve
-        gAnim.ms = MS[gAnim.pattern] + (gAnim.pattern == 1 ? 150 * DWORD(which.size() - 1) : 0);
+        static const DWORD MS[6] = {2000, 2000, 2200, 2200, 1400, 1500};   // trace, write, neon, liquid, brush, dissolve
+        gAnim.ms = MS[gAnim.pattern] + (gAnim.pattern == 1 ? 250 * DWORD(which.size() - 1) : 0);
         if (!fresh) gAnim.ms = gAnim.ms * 4 / 5;   // a changing digit: a little quicker
     }
-    gAnim.at = GetTickCount();
+    gAnim.begun = GetTickCount();
     AnimDraw(0);   // its first frame: the caller shows it
     SetTimer(gL.video, T_ANIM, 15, nullptr);
 }
+static int gAnimMinute = -1; static bool gRedrawAfterAnim;   // the minute the playing animation shows; a redraw waiting for it
+static void RenderOverlay();
 static void AnimTick() {
     if (!gAnim.kind || !gOverlay) { KillTimer(gL.video, T_ANIM); gAnim = ClockAnim{}; return; }
-    const double t = (GetTickCount() - gAnim.at) / double(gAnim.ms);
+    const DWORD now = GetTickCount();
+    if (!gAnim.started) { gAnim.started = true; gAnim.last = now; }
+    gAnim.played += std::min<DWORD>(now - gAnim.last, 40); gAnim.last = now;
+    const double t = gAnim.played / double(gAnim.ms);
     const RECT box = gAnim.box;
-    if (t >= 1) AnimEnd(); else AnimDraw(t);
+    if (t >= 1) {
+        static const wchar_t* NAMES[] = {L"trace", L"write", L"neon", L"liquid", L"brush", L"dissolve"};
+        Log(L"clock anim: %ls, %zu digit(s), %d frames, %.1f ms to draw one, played in %lu ms (%lu ms after it began)",
+            gAnim.kind == 1 ? L"flip" : NAMES[gAnim.pattern], gAnim.cells.size(), gAnim.frames, gAnim.frames ? gAnim.drawMs / gAnim.frames : 0.0,
+            gAnim.played, now - gAnim.begun);
+        AnimEnd();
+        if (gRedrawAfterAnim) { gRedrawAfterAnim = false; RenderOverlay(); return; }   // the data that came in meanwhile
+    } else {
+        LARGE_INTEGER q0, q1, qf; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+        AnimDraw(t);
+        QueryPerformanceCounter(&q1); gAnim.drawMs += (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart; gAnim.frames++;
+    }
     ShowPart(*gOverlay, box);
 }
 
 static bool gShowAnim;   // the lock screen just came up: draw-in plays for the whole clock
+static int MinuteNow() { SYSTEMTIME s; GetLocalTime(&s); return s.wHour * 60 + s.wMinute; }
 static void RenderOverlay() {
     FitScreen();
     const int w = gL.mon.right - gL.mon.left, h = gL.mon.bottom - gL.mon.top;
     const bool fresh = gShowAnim; gShowAnim = false;
     if (!gL.shown) {   // parked all day: draw, hand it to the window, keep nothing
-        AnimEnd(); delete gOverlay; gOverlay = nullptr; gClk = ClockShape{};
+        AnimEnd(); gRedrawAfterAnim = false; delete gOverlay; gOverlay = nullptr; gClk = ClockShape{};
         Dib out(w, h); DrawOverlay(out); ShowLayer(out, 255); return;
     }
-    AnimEnd();   // a redraw during one: it ends where it was going
+    // New widget data (weather, GitHub, the home server: fetched as the lock comes up) during an animation: the redraw
+    // waits for it to finish, else the animation would be cut short. A new minute doesn't wait: its digits animate next.
+    if (gAnim.kind && !fresh && MinuteNow() == gAnimMinute) {
+        if (!gRedrawAfterAnim) Log(L"clock anim: a redraw waits for it to finish");
+        gRedrawAfterAnim = true; return;
+    }
+    AnimEnd(); gRedrawAfterAnim = false;   // a redraw during one: it ends where it was going
     if (!gOverlay || gOverlay->w != w || gOverlay->h != h) { delete gOverlay; gOverlay = new Dib(w, h); gClk = ClockShape{}; }
     const int anim = gL.signin || gL.fading ? 0 : int(std::min<DWORD>(UserSetting(L"ClockAnim", 0), 2));
     if (!anim) gClk = ClockShape{};   // nothing to compare with when one is switched on
@@ -3230,6 +3258,7 @@ static void RenderOverlay() {
     DrawOverlay(*gOverlay);
     gWantClk = false;
     if (anim) AnimBegin(anim, fresh, prev, was);
+    if (gAnim.kind) gAnimMinute = MinuteNow();
     gClk.base.clear(); gClk.base.shrink_to_fit(); gClk.figs.clear(); gClk.figs.shrink_to_fit();   // kept: the digits and their boxes
     ShowLayer(*gOverlay, 255);
 }
