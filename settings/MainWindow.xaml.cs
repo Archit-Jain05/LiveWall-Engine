@@ -125,6 +125,8 @@ public partial class MainWindow : Window
         ClockFont.SelectedItem = FontChoiceFor(Settings.Str("ClockFont"));
         GreetingFont.SelectedItem = FontChoiceFor(Settings.Str("GreetingFont"));
         ClockAnim.SelectedIndex = Math.Clamp(Settings.Dw("ClockAnim", 0), 0, 2);
+        DrawPattern.SelectedIndex = Math.Clamp(Settings.Dw("DrawPattern", 0), 0, PatternNotes.Length - 1);
+        ShowPatternRow();
         if (!GitHubUser.IsKeyboardFocused) GitHubUser.Text = Settings.Str("GitHubUser");
         if (!HomelabUrl.IsKeyboardFocused) HomelabUrl.Text = Settings.Str("HomelabUrl");
         if (!HomelabKey.IsKeyboardFocused && HomelabKey.Password != Settings.Str("HomelabKey")) HomelabKey.Password = Settings.Str("HomelabKey");
@@ -434,8 +436,29 @@ public partial class MainWindow : Window
     }
     void ClockAnim_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        ShowPatternRow();
         if (loading || ClockAnim.SelectedIndex < 0) return;
         Settings.SetDw("ClockAnim", ClockAnim.SelectedIndex);   // a still preview can't show it: "Try it" can
+    }
+    static readonly string[] PatternNotes =
+    {
+        "A pen traces the outlines, then the digits fill in.",
+        "One digit after another, left to right, like handwriting.",
+        "A glowing pen traces them, then the glow settles into the digits.",
+        "The outline appears, then the digits fill up from the bottom like a glass.",
+        "A soft brush sweeps across each digit.",
+        "The digits appear grain by grain.",
+    };
+    void ShowPatternRow()   // only for Draw in
+    {
+        DrawPatternRow.Visibility = ClockAnim.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        if (DrawPattern.SelectedIndex >= 0) DrawPatternNote.Text = PatternNotes[DrawPattern.SelectedIndex];
+    }
+    void DrawPattern_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        ShowPatternRow();
+        if (loading || DrawPattern.SelectedIndex < 0) return;
+        Settings.SetDw("DrawPattern", DrawPattern.SelectedIndex);
     }
 
     void AnalogFace_SelectionChanged(object sender, SelectionChangedEventArgs e)

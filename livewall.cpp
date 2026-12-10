@@ -1223,7 +1223,7 @@ static void MirrorUserSettings(const std::wstring& sid) {
     static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes", L"AnalogFace",
                                     L"ImageSlideMinutes2", L"ImageSlideMinutes3", L"ImageSlideMinutes4", L"WidgetRows", L"WidgetColorMode", L"WidgetColor",
                                     L"ClockFormat", L"Greeting", L"GreetingSize", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor", L"CountdownIcon",
-                                    L"WidgetBorder", L"WidgetBorderColor", L"ClockAnim"};
+                                    L"WidgetBorder", L"WidgetBorderColor", L"ClockAnim", L"DrawPattern"};
     std::wstring uk = sid + L"\\Software\\LiveWall";
     for (auto n : names) {
         DWORD v = 0, sz = sizeof v;
@@ -3027,6 +3027,7 @@ static struct ClockAnim {
     std::vector<std::vector<float>> lens;                              //   their length so far at each point
     COLORREF col = 0; float penW = 2; std::unique_ptr<Dib> ink;        //   the pen: the clock's colour, width; what it drew
     bool depth = false;                                                //   behind the buildings, like the digits
+    int pattern = 0; std::vector<int> figCell;                         //   DrawPattern; each outline's cell
 } gAnim;
 static std::vector<uint32_t> CutBox(const uint32_t* px, int W, const RECT& r, int y0 = 0) {   // rows of px start at y0
     std::vector<uint32_t> v; v.reserve(size_t(r.right - r.left) * (r.bottom - r.top));
@@ -3080,43 +3081,80 @@ static void AnimDraw(double t) {   // frame t (0..1) into the overlay picture
         }
         return;
     }
-    // draw-in: the pen along every outline at once, then the digits filling in as it lifts
-    double r = std::min(1.0, t / 0.7); const double pen = r * r * (3 - 2 * r);
-    double a = std::clamp((t - 0.55) / 0.45, 0.0, 1.0); a = a * a * (3 - 2 * a);
-    Dib& ink = *gAnim.ink; ink.Clear();
-    {
+    // Draw-in, in one of the patterns (LiveWall Settings: DrawPattern). Each animated digit has a box (cell) and its
+    // own progress u: all together, or one after another for Write. The pen patterns (trace, write, neon; liquid's
+    // glass) draw the outlines into `ink`; the digit fills in as the pen lifts, or shows through a mask (liquid, brush,
+    // dissolve).
+    enum { TRACE, WRITE, NEON, LIQUID, BRUSH, DISSOLVE };
+    const int pat = gAnim.pattern; const size_t K = gAnim.cells.size();
+    auto ease = [](double v) { v = std::clamp(v, 0.0, 1.0); return v * v * (3 - 2 * v); };
+    const double stag = pat == WRITE && K > 1 ? 0.5 / K : 0;   // Write: each digit starts this much after the one before
+    auto uOf = [&](size_t c) { return std::clamp((t - c * stag) / (1 - (K - 1) * stag), 0.0, 1.0); };
+    const bool pen = pat == TRACE || pat == WRITE || pat == NEON || pat == LIQUID;
+    if (pen) {
+        Dib& ink = *gAnim.ink; ink.Clear();
         Graphics g(ink.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.TranslateTransform(-float(B.left), -float(B.top));
-        Pen p(Color(255, 255, 255, 255), gAnim.penW); p.SetLineJoin(LineJoinRound); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+        auto mkPen = [](float w, int a) { auto* p = new Pen(Color(BYTE(a), 255, 255, 255), w); p->SetLineJoin(LineJoinRound); p->SetStartCap(LineCapRound); p->SetEndCap(LineCapRound); return std::unique_ptr<Pen>(p); };
+        auto core = mkPen(pat == NEON ? gAnim.penW * 0.8f : pat == LIQUID ? gAnim.penW * 0.6f : gAnim.penW, 255);
+        auto glow = mkPen(gAnim.penW * 4.f, 70), glow2 = mkPen(gAnim.penW * 2.2f, 110);   // neon: soft light round the line
         std::vector<PointF> part;
         for (size_t i = 0; i < gAnim.figs.size(); i++) {
             const auto& P = gAnim.figs[i]; const auto& L = gAnim.lens[i];
             if (P.size() < 2) continue;
-            const float upto = float(pen) * L.back(); part.clear(); part.push_back(P[0]);
+            const double u = uOf(size_t(gAnim.figCell[i]));
+            const float upto = float(pat == LIQUID ? ease(u / 0.35) : ease(u / 0.7)) * L.back();   // liquid: the glass first, quickly
+            part.clear(); part.push_back(P[0]);
             for (size_t j = 1; j < P.size(); j++) {
                 if (L[j] <= upto) { part.push_back(P[j]); continue; }
-                const float u = (upto - L[j - 1]) / std::max(1e-3f, L[j] - L[j - 1]);
-                part.push_back(PointF(P[j - 1].X + (P[j].X - P[j - 1].X) * u, P[j - 1].Y + (P[j].Y - P[j - 1].Y) * u));
+                const float w = (upto - L[j - 1]) / std::max(1e-3f, L[j] - L[j - 1]);
+                part.push_back(PointF(P[j - 1].X + (P[j].X - P[j - 1].X) * w, P[j - 1].Y + (P[j].Y - P[j - 1].Y) * w));
                 break;
             }
-            if (part.size() >= 2) g.DrawLines(&p, part.data(), int(part.size()));
+            if (part.size() < 2) continue;
+            if (pat == NEON) { g.DrawLines(glow.get(), part.data(), int(part.size())); g.DrawLines(glow2.get(), part.data(), int(part.size())); }
+            g.DrawLines(core.get(), part.data(), int(part.size()));
         }
     }
     GdiFlush();
     const bool dep = gAnim.depth && gL.depth.size() == size_t(W) * d.h;
-    const int R = GetRValue(gAnim.col), G = GetGValue(gAnim.col), Bl = GetBValue(gAnim.col);
-    for (const RECT& c : gAnim.cells)
+    int R = GetRValue(gAnim.col), G = GetGValue(gAnim.col), Bl = GetBValue(gAnim.col);
+    if (pat == NEON) { R += (255 - R) * 2 / 5; G += (255 - G) * 2 / 5; Bl += (255 - Bl) * 2 / 5; }   // a lit tube: brighter
+    auto mix = [](uint32_t pb, uint32_t pn, double m) {   // premultiplied, m of the way from pb to pn
+        uint32_t p = 0;
+        for (int s = 0; s < 32; s += 8) { const int cb = pb >> s & 255, cn = pn >> s & 255; p |= uint32_t(cb + int((cn - cb) * m)) << s; }
+        return p;
+    };
+    auto grain = [](int x, int y) {   // a fixed random number for each 2x2 block, 0..1
+        uint32_t h = uint32_t(x >> 1) * 73856093u ^ uint32_t(y >> 1) * 19349663u; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+        return (h & 0xFFFF) / 65535.0;
+    };
+    for (size_t ci = 0; ci < K; ci++) {
+        const RECT& c = gAnim.cells[ci]; const double u = uOf(ci), e = ease(u);
+        const double fill = ease((u - 0.55) / 0.45);                     // pen patterns: the digit fills as the pen lifts
+        const double cw = std::max(1L, c.right - c.left), chh = std::max(1L, c.bottom - c.top);
+        // liquid: a wavy surface rising from the bottom (higher than the top at the end, so all of it is under)
+        const double A = gClk.capH * 0.035 * (1 - 0.6 * e), lam = std::max(8.0, gClk.capH * 0.45), level0 = c.bottom - (chh + 2 * A) * e;
+        const double outline = pat == LIQUID ? 0.55 * (1 - ease((u - 0.8) / 0.2)) : 1 - fill;   // how much of the pen shows
         for (int y = c.top; y < c.bottom; y++) {
             uint32_t* row = d.px + size_t(y) * W;
             for (int x = c.left; x < c.right; x++) {
-                const uint32_t pb = at(gAnim.b, x, y), pn = at(gAnim.n, x, y);
-                uint32_t p = 0;
-                for (int s = 0; s < 32; s += 8) { const int cb = pb >> s & 255, cn = pn >> s & 255; p |= uint32_t(cb + int((cn - cb) * a)) << s; }
-                int cov = ink.px[size_t(y - B.top) * bw + (x - B.left)] >> 8 & 255;
-                if (cov && dep) cov = cov * (255 - gL.depth[size_t(y) * W + x]) / 255;   // behind the buildings, like the digits
-                if (cov) Blend(p, R, G, Bl, int(cov * (1 - a)));
+                double m;
+                switch (pat) {
+                case LIQUID: m = std::clamp((y - (level0 + A * sin(x * 6.2832 / lam + u * 9))) / 3 + 0.5, 0.0, 1.0); break;
+                case BRUSH: { const double s = (x - c.left) / cw * 0.8 + (y - c.top) / chh * 0.2, E = -0.15 + 1.3 * e; m = std::clamp((E - s) / 0.15, 0.0, 1.0); break; }
+                case DISSOLVE: m = std::clamp((e * 1.25 - grain(x, y)) / 0.25, 0.0, 1.0); break;
+                default: m = fill;
+                }
+                uint32_t p = mix(at(gAnim.b, x, y), at(gAnim.n, x, y), m);
+                if (pen && outline > 0) {
+                    int cov = gAnim.ink->px[size_t(y - B.top) * bw + (x - B.left)] >> 8 & 255;
+                    if (cov && dep) cov = cov * (255 - gL.depth[size_t(y) * W + x]) / 255;   // behind the buildings, like the digits
+                    if (cov) Blend(p, R, G, Bl, int(cov * outline));
+                }
                 row[x] = p;
             }
         }
+    }
 }
 // After a redraw: animate the digits that changed since `was` (all of them on a fresh lock screen, for draw-in).
 static void AnimBegin(int kind, bool fresh, const std::vector<uint32_t>& prev, const ClockShape& was) {
@@ -3141,14 +3179,17 @@ static void AnimBegin(int kind, bool fresh, const std::vector<uint32_t>& prev, c
     gAnim.b = CutBox(gClk.base.data(), W, box, gClk.baseY0);
     if (kind == 1) { gAnim.o = CutBox(prev.data(), W, box); gAnim.hinge = gClk.top + gClk.capH / 2; gAnim.ms = 600; }
     else {
-        for (int i : which) for (auto& fg : gClk.figs[i]) {
+        gAnim.pattern = int(std::min<DWORD>(UserSetting(L"DrawPattern", 0), 5));
+        for (size_t c = 0; c < which.size(); c++) for (auto& fg : gClk.figs[which[c]]) {   // cells are in digit order: left to right
             std::vector<float> L(fg.size(), 0.f);
             for (size_t j = 1; j < fg.size(); j++) L[j] = L[j - 1] + std::hypot(fg[j].X - fg[j - 1].X, fg[j].Y - fg[j - 1].Y);
-            gAnim.figs.push_back(fg); gAnim.lens.push_back(std::move(L));
+            gAnim.figs.push_back(fg); gAnim.lens.push_back(std::move(L)); gAnim.figCell.push_back(int(c));
         }
         gAnim.col = gClk.col; gAnim.penW = std::max(1.5f, gClk.capH * 0.014f); gAnim.depth = DepthEnabled();
         gAnim.ink.reset(new Dib(box.right - box.left, box.bottom - box.top));
-        gAnim.ms = fresh ? 1300 : 1000;
+        static const DWORD MS[6] = {1300, 1500, 1400, 1400, 900, 1000};   // trace, write, neon, liquid, brush, dissolve
+        gAnim.ms = MS[gAnim.pattern] + (gAnim.pattern == 1 ? 150 * DWORD(which.size() - 1) : 0);
+        if (!fresh) gAnim.ms = gAnim.ms * 4 / 5;   // a changing digit: a little quicker
     }
     gAnim.at = GetTickCount();
     AnimDraw(0);   // its first frame: the caller shows it
@@ -4010,17 +4051,17 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         Gdiplus::GetImageEncoders(n, sz, ici); for (UINT i = 0; i < n; i++) if (!wcscmp(ici[i].MimeType, L"image/png")) png = ici[i].Clsid;
         rc = res.Save(argv[3], &png, nullptr);
         if (rc) Log(L"render: save status %d, bg status %d", rc, bg.GetLastStatus());
-        if (const char* af = getenv("LW_ANIMFRAMES")) {   // tests: the clock animation (1 flip, 2 draw-in) as 7 frames, <out>-0.png ..
-            const int kind = atoi(af) == 1 ? 1 : 2;
+        if (const char* af = getenv("LW_ANIMFRAMES")) {   // tests: the clock animation as 7 frames, <out>-0.png ..: 1 flip,
+            const int kind = atoi(af) == 1 ? 1 : 2, fresh = atoi(af) == 2;   // 2 draw-in as the lock comes up, 3 draw-in at a minute
             gL.shown = true; gOverlay = new Dib(out.w, out.h);
             std::vector<uint32_t> prev; ClockShape was;
             gWantClk = true;
-            if (kind == 1) {   // from the minute before
+            if (!fresh) {   // from the minute before
                 gMinuteShift = -1; DrawOverlay(*gOverlay); gMinuteShift = 0;
                 prev.assign(gOverlay->px, gOverlay->px + size_t(out.w) * out.h); was.digs = gClk.digs; was.cells = gClk.cells;
             }
             DrawOverlay(*gOverlay); gWantClk = false;
-            AnimBegin(kind, kind == 2, prev, was);
+            AnimBegin(kind, fresh, prev, was);
             for (int i = 0; i <= 6; i++) {
                 if (gAnim.kind) AnimDraw(i / 6.0);
                 Gdiplus::Bitmap fo(out.w, out.h, out.w * 4, PixelFormat32bppPARGB, (BYTE*)gOverlay->px), fr(out.w, out.h, PixelFormat32bppARGB);

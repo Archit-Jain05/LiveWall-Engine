@@ -279,8 +279,23 @@
                                 </ComboBox>
                                 <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                     <TextBlock Style="{StaticResource RowTitle}" Text="Animation" />
-                                    <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="Flip: a digit flips over when it changes, like a split-flap clock. Draw in: a pen traces the digits, then they fill in, when the lock screen comes up and when they change." />
+                                    <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="Flip: a digit flips over when it changes, like a split-flap clock. Draw in: the whole clock is drawn when the lock screen comes up, then each digit on its own as it changes." />
                                     <Button Content="Try it on the lock screen" Click="PreviewLock_Click" HorizontalAlignment="Left" Margin="0,8,0,0" Padding="10,4" />
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel x:Name="DrawPatternRow" Margin="38,12,0,0">
+                                <ComboBox x:Name="DrawPattern" DockPanel.Dock="Right" Width="240" VerticalAlignment="Center" SelectionChanged="DrawPattern_SelectionChanged"
+                                          AutomationProperties.Name="Drawing pattern">
+                                    <ComboBoxItem Content="Trace" ToolTip="A pen traces the outlines, then they fill in" />
+                                    <ComboBoxItem Content="Write" ToolTip="One digit after another, like handwriting" />
+                                    <ComboBoxItem Content="Neon" ToolTip="A glowing pen, settling into the digit" />
+                                    <ComboBoxItem Content="Liquid" ToolTip="Fills up from the bottom, like a glass" />
+                                    <ComboBoxItem Content="Brush" ToolTip="A brush sweeps across" />
+                                    <ComboBoxItem Content="Dissolve" ToolTip="Appears grain by grain" />
+                                </ComboBox>
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Text="Drawing pattern" FontSize="14" />
+                                    <TextBlock x:Name="DrawPatternNote" Style="{StaticResource RowNote}" TextWrapping="Wrap" />
                                 </StackPanel>
                             </DockPanel>
                         </StackPanel>
