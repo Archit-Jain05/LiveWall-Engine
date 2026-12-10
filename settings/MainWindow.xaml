@@ -252,6 +252,40 @@
                     <TextBlock Text="Style" Style="{StaticResource SectionTitle}" />
                     <WrapPanel x:Name="StyleCards" />
 
+                    <TextBlock Text="Font and animation" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <DockPanel>
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8D2;" />
+                                <ComboBox x:Name="ClockFont" DockPanel.Dock="Right" Width="240" VerticalAlignment="Center" SelectionChanged="ClockFont_SelectionChanged"
+                                          AutomationProperties.Name="Clock font" MaxDropDownHeight="420">
+                                    <ComboBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate></ComboBox.ItemsPanel>
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate><TextBlock Text="{Binding Label}" FontFamily="{Binding Family}" FontSize="15" /></DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Clock font" />
+                                    <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="Default: SF Pro if you have it. The style still shapes it: Tall and Compressed make the digits taller." />
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel Margin="0,12,0,0">
+                                <TextBlock Style="{StaticResource RowIcon}" Text="&#xE768;" VerticalAlignment="Top" Margin="2,2,18,0" />
+                                <ComboBox x:Name="ClockAnim" DockPanel.Dock="Right" Width="240" VerticalAlignment="Top" SelectionChanged="ClockAnim_SelectionChanged"
+                                          AutomationProperties.Name="Clock animation">
+                                    <ComboBoxItem Content="None" />
+                                    <ComboBoxItem Content="Flip" />
+                                    <ComboBoxItem Content="Draw in" />
+                                </ComboBox>
+                                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Animation" />
+                                    <TextBlock Style="{StaticResource RowNote}" TextWrapping="Wrap" Text="Flip: a digit flips over when it changes, like a split-flap clock. Draw in: a pen traces the digits, then they fill in, when the lock screen comes up and when they change." />
+                                    <Button Content="Try it on the lock screen" Click="PreviewLock_Click" HorizontalAlignment="Left" Margin="0,8,0,0" Padding="10,4" />
+                                </StackPanel>
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
+
                     <TextBlock Text="Colour" Style="{StaticResource SectionTitle}" />
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
@@ -305,6 +339,16 @@
                                     <ComboBoxItem Content="Extra large" />
                                 </ComboBox>
                                 <TextBlock Text="Text size" VerticalAlignment="Center" FontSize="14" />
+                            </DockPanel>
+                            <DockPanel Margin="38,12,0,0">
+                                <ComboBox x:Name="GreetingFont" DockPanel.Dock="Right" Width="190" SelectionChanged="GreetingFont_SelectionChanged"
+                                          AutomationProperties.Name="Greeting font" MaxDropDownHeight="420">
+                                    <ComboBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate></ComboBox.ItemsPanel>
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate><TextBlock Text="{Binding Label}" FontFamily="{Binding Family}" FontSize="15" /></DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                                <TextBlock Text="Font" VerticalAlignment="Center" FontSize="14" />
                             </DockPanel>
                         </StackPanel>
                     </Border>

@@ -1223,7 +1223,7 @@ static void MirrorUserSettings(const std::wstring& sid) {
     static const wchar_t* names[] = {L"ClockStyle", L"ClockColor", L"Widgets", L"WidgetsRight", L"DepthEffect", L"PauseOnBattery", L"WorkMode", L"ImageSlideMinutes", L"AnalogFace",
                                     L"ImageSlideMinutes2", L"ImageSlideMinutes3", L"ImageSlideMinutes4", L"WidgetRows", L"WidgetColorMode", L"WidgetColor",
                                     L"ClockFormat", L"Greeting", L"GreetingSize", L"WidgetsSide", L"WidgetBg", L"WidgetBgColor", L"CountdownIcon",
-                                    L"WidgetBorder", L"WidgetBorderColor"};
+                                    L"WidgetBorder", L"WidgetBorderColor", L"ClockAnim"};
     std::wstring uk = sid + L"\\Software\\LiveWall";
     for (auto n : names) {
         DWORD v = 0, sz = sizeof v;
@@ -1233,7 +1233,7 @@ static void MirrorUserSettings(const std::wstring& sid) {
     }
     // HomelabKey too: a read-only key to the same summary the lock screen already caches in HKLM
     for (auto n : {L"WidgetOrder", L"GitHubUser", L"GreetingName", L"WeatherLat", L"WeatherLon", L"WeatherCity", L"HomelabUrl", L"HomelabKey",
-                   L"CountdownName", L"CountdownDate", L"CountdownFrom"}) {
+                   L"CountdownName", L"CountdownDate", L"CountdownFrom", L"ClockFont", L"GreetingFont"}) {
         std::wstring v = RegStr(HKEY_USERS, uk, n);
         if (!v.empty()) RegSetKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n, REG_SZ, v.c_str(), DWORD((v.size() + 1) * 2));
         else RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, USER_COPY, n);
@@ -1736,6 +1736,41 @@ static void Squircle(Gdiplus::GraphicsPath& p, const Gdiplus::RectF& rc, float r
     p.CloseFigure();
 }
 
+// The user's font for the clock or the greeting (LiveWall Settings: ClockFont, GreetingFont), if Windows has it, else
+// def. Fonts installed for one user only are invisible to SYSTEM (the lock screen): they're loaded privately, once.
+static std::wstring ChosenFont(const wchar_t* setting, const std::wstring& def) {
+    const std::wstring f = UserStr(setting, L"");
+    if (f.empty() || f.size() >= LF_FACESIZE) return def;
+    if (FontExists(f.c_str())) return f;
+    static bool loaded;
+    if (loaded || gL.profile.empty()) return def;
+    loaded = true;
+    const std::wstring dir = gL.profile + L"\\AppData\\Local\\Microsoft\\Windows\\Fonts\\";
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const wchar_t* ext = wcsrchr(fd.cFileName, L'.');
+            if (!(fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) && ext &&
+                (!_wcsicmp(ext, L".ttf") || !_wcsicmp(ext, L".otf") || !_wcsicmp(ext, L".ttc")))
+                AddFontResourceExW((dir + fd.cFileName).c_str(), FR_PRIVATE, nullptr);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return FontExists(f.c_str()) ? f : def;
+}
+
+// The big clock as last drawn, for its animations (LiveWall Settings: ClockAnim). Filled only when asked (gWantClk),
+// so the parked overlay keeps none of it.
+struct ClockShape {
+    std::wstring digs;                                                 // "1141"
+    std::vector<RECT> cells;                                           // each digit's box, screen pixels
+    std::vector<std::vector<std::vector<Gdiplus::PointF>>> figs;       // each digit's outline, flattened: its figures
+    std::vector<uint32_t> base; int baseY0 = 0, baseY1 = 0;            // the picture before the digits went on (full rows)
+    COLORREF col = 0; int top = 0, capH = 0;
+};
+static ClockShape gClk; static bool gWantClk;
+static int gMinuteShift;   // draw the clock this many minutes off (the flip's demo in the preview)
+
 // ---------- drawing ----------
 static void DrawOverlay(Dib& out) {
     using namespace Gdiplus;
@@ -1746,6 +1781,11 @@ static void DrawOverlay(Dib& out) {
     LockInfo in; GatherInfo(in);
     SYSTEMTIME st; GetLocalTime(&st);
     if (const char* ft = getenv("LW_TIME")) { st.wHour = WORD(atoi(ft) / 100); st.wMinute = WORD(atoi(ft) % 100); }   // --render tests: HHMM
+    if (gMinuteShift) {
+        FILETIME ft; SystemTimeToFileTime(&st, &ft);
+        ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}}; u.QuadPart += ULONGLONG(LONGLONG(gMinuteShift) * 600000000LL);
+        ft = {u.LowPart, u.HighPart}; FileTimeToSystemTime(&ft, &st);
+    }
     Dib m(W, H); SetBkMode(m.dc, TRANSPARENT); SetTextColor(m.dc, RGB(255, 255, 255));
     // ---------- widget layout: the user's widgets in the user's order (LiveWall Settings). A column that runs out of
     // height continues in a second one beside it. Layout units (a 1080-tall screen). ----------
@@ -1925,7 +1965,8 @@ static void DrawOverlay(Dib& out) {
     for (auto& p : lay) { minX = std::min(minX, p.x); maxX = std::max(maxX, p.x + p.w); minY = std::min(minY, p.y); }
     const double leftStart = side != 0 || !groups ? 110 : margin + span + 76;   // the left-aligned style: clear of the widgets
     {
-        HFONT probe = MakeFont(gL.faceBold, 1000, LK.weight);
+        const std::wstring cface = ChosenFont(L"ClockFont", gL.faceBold);   // the user's font, or the style's own (SF Pro)
+        HFONT probe = MakeFont(cface, 1000, LK.weight);
         HGDIOBJ o = SelectObject(m.dc, probe);
         const int cap = std::max(1, CapHeight(m.dc)); int adv = 0;
         for (wchar_t c = L'0'; c <= L'9'; c++) { SIZE z{}; GetTextExtentPoint32W(m.dc, &c, 1, &z); adv = std::max(adv, int(z.cx)); }
@@ -1951,7 +1992,7 @@ static void DrawOverlay(Dib& out) {
         // precision) and fill them with GDI+ anti-aliasing, so the digits are smooth and sharp
         const int SS = 4;
         HFONT fc = CreateFontW(-em * SS, LK.width == 100 ? 0 : tm.tmAveCharWidth * em / 1000 * LK.width / 100 * SS, 0, 0, LK.weight, 0, 0, 0,
-                               DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, gL.faceBold.c_str());
+                               DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, cface.c_str());
         std::wstring fmt = getenv("LW_H24") ? L"HH:mm" : UserShortTime(); bool h24 = fmt.find(L'H') != std::wstring::npos, pad = fmt.find(h24 ? L"HH" : L"hh") != std::wstring::npos;
         int hour = h24 ? st.wHour : (st.wHour % 12 ? st.wHour % 12 : 12);
         wchar_t hh[8], mm[8]; swprintf(hh, 8, pad ? L"%02d" : L"%d", hour); swprintf(mm, 8, L"%02d", st.wMinute);
@@ -1976,7 +2017,7 @@ static void DrawOverlay(Dib& out) {
         std::vector<std::vector<float>> prof(digs.size());   // each digit's growth (stretch > 1)
         if (LK.stretch > 1.001) {
             HFONT fa = CreateFontW(-em, LK.width == 100 ? 0 : tm.tmAveCharWidth * em / 1000 * LK.width / 100, 0, 0, LK.weight, 0, 0, 0,
-                                   DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, gL.faceBold.c_str());
+                                   DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, cface.c_str());
             HGDIOBJ oa = SelectObject(m.dc, fa);
             GLYPHMETRICS g1; MAT2 id{{0, 1}, {0, 0}, {0, 0}, {0, 1}}; double stem = natCap * 0.18;   // fallback
             DWORD n1 = GetGlyphOutlineW(m.dc, L'1', GGO_GRAY8_BITMAP, &g1, 0, nullptr, &id);
@@ -2004,6 +2045,31 @@ static void DrawOverlay(Dib& out) {
                         BYTE(ty[i] & PT_CLOSEFIGURE ? PathPointTypeCloseSubpath : 0);
             }
             GraphicsPath path(gp.data(), gt.data(), np, FillModeWinding);
+            if (gWantClk) {   // for the animations: each digit's box and its outline as lines
+                gClk = ClockShape{}; gClk.digs = digs; gClk.top = top; gClk.capH = capH;
+                gClk.figs.assign(digs.size(), {});
+                std::vector<RECT> cell(digs.size(), RECT{INT_MAX, INT_MAX, INT_MIN, INT_MIN});
+                auto digitAt = [&](float x) { int gi = 0; while (gi + 1 < int(gx.size()) && x * SS >= gx[gi + 1]) gi++; return gi; };
+                std::unique_ptr<GraphicsPath> fp(path.Clone()); fp->Flatten(nullptr, 0.35f);
+                PathData pd; fp->GetPathData(&pd);
+                int d = 0; std::vector<PointF>* cur = nullptr;
+                for (int i = 0; i < pd.Count; i++) {
+                    const PointF p = pd.Points[i]; const BYTE t = pd.Types[i];
+                    if ((t & PathPointTypePathTypeMask) == PathPointTypeStart) { d = digitAt(p.X); gClk.figs[d].emplace_back(); cur = &gClk.figs[d].back(); }
+                    if (!cur) continue;
+                    cur->push_back(p);
+                    if (t & PathPointTypeCloseSubpath) cur->push_back(cur->front());
+                    RECT& r = cell[d];
+                    r.left = std::min<LONG>(r.left, LONG(floorf(p.X))); r.right = std::max<LONG>(r.right, LONG(ceilf(p.X)));
+                    r.top = std::min<LONG>(r.top, LONG(floorf(p.Y))); r.bottom = std::max<LONG>(r.bottom, LONG(ceilf(p.Y)));
+                }
+                const int mg = int(bold + round) + 3;   // the heavier outline and the anti-aliasing
+                for (RECT r : cell) {
+                    if (r.left > r.right) r = RECT{0, 0, 0, 0};
+                    else r = RECT{std::max(0L, r.left - mg), std::max(0L, r.top - mg), std::min<LONG>(W, r.right + mg), std::min<LONG>(H, r.bottom + mg)};
+                    gClk.cells.push_back(r);
+                }
+            }
             SolidBrush wb(Color(255, 255, 255, 255));
             {
                 Graphics g(m.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.FillPath(&wb, &path);
@@ -2071,6 +2137,12 @@ static void DrawOverlay(Dib& out) {
         else if (tone == 1) col = gL.tintL > 0.30 ? Tone(0.10, 0.40, 0.60) : Tone(0.82, 0.30, 0.60);
         else if (tone == 2) col = gL.tintL > 0.70 ? Tone(0.22, 0.35, 0.65) : Tone(0.85, 0.45, 0.75);
         else if (tone == 3) { col = gL.tintL > 0.30 ? Tone(0.17, 0.35, 0.55) : Tone(0.78, 0.25, 0.45); alpha = 165; }
+        if (gWantClk && !gClk.cells.empty()) {   // the animations start from what's under the digits
+            int a = H, b = 0; for (const RECT& r : gClk.cells) if (r.bottom > r.top) { a = std::min<int>(a, r.top); b = std::max<int>(b, r.bottom); }
+            gClk.baseY0 = std::max(0, a - K(40)); gClk.baseY1 = std::min(H, std::max(a, b) + K(40));   // room for an old digit a bit larger
+            gClk.base.assign(out.px + size_t(gClk.baseY0) * W, out.px + size_t(gClk.baseY1) * W);
+            gClk.col = col;
+        }
         for (int y = y0; y < y1; y++)
             for (int x = 0; x < W; x++) {
                 int c = cov[size_t(y - y0) * W + x]; if (!c) continue;
@@ -2126,9 +2198,12 @@ static void DrawOverlay(Dib& out) {
         auto width = [&](HFONT fo, const std::wstring& t) { HGDIOBJ o = SelectObject(m.dc, fo); SIZE z{}; GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); SelectObject(m.dc, o); return int(z.cx); };
         static const int SIZE_PCT[] = {70, 100, 130, 160};   // Settings: small, medium, large, extra large; still cut down to what fits
         const int sizePct = SIZE_PCT[std::min<DWORD>(UserSetting(L"GreetingSize", 1), 3)];
-        for (em = std::max(K(20), int(K(LK.cap) * 0.476 / 0.70 * sizePct / 100)); ; em = int(em * 0.95)) {   // 47.6% of the clock; SF Pro's capitals are 0.70 em
+        const std::wstring gface = ChosenFont(L"GreetingFont", gL.faceText);   // the user's font, or the lock screen's own
+        double capEm = 0.70;   // its capitals' height in em (SF Pro's 0.70), so any font comes out the same size
+        { HFONT pf = MakeFont(gface, 1000, FW_NORMAL); HGDIOBJ po = SelectObject(m.dc, pf); capEm = std::clamp(CapHeight(m.dc) / 1000.0, 0.4, 0.9); SelectObject(m.dc, po); DeleteObject(pf); }
+        for (em = std::max(K(20), int(K(LK.cap) * 0.476 / capEm * sizePct / 100)); ; em = int(em * 0.95)) {   // capitals 47.6% of the clock's
             if (fg) DeleteObject(fg);
-            fg = MakeFont(gL.faceText, em, FW_NORMAL); lines.clear();
+            fg = MakeFont(gface, em, FW_NORMAL); lines.clear();
             for (auto& snt : sentences) {   // each sentence on its own line(s), wrapped by words
                 std::wstring cur;
                 for (size_t p = 0; p < snt.size();) {
@@ -2190,6 +2265,17 @@ static void DrawOverlay(Dib& out) {
     int tcx = 0, tcy = 0, tcr = 0, acx = 0, acy = 0, ar = 0, aFace = 0; uint32_t aAccent = 0xFF9F0A, aAccent2 = 0xFF3B26;
     auto aFace0 = [&] { return UserSetting(L"AnalogFace", 0) == 1; };
     auto TW = [&](HFONT fo, const std::wstring& t) { HGDIOBJ o = SelectObject(m.dc, fo); SIZE z{}; GetTextExtentPoint32W(m.dc, t.c_str(), int(t.size()), &z); SelectObject(m.dc, o); return int(z.cx); };
+    auto wrap = [&](HFONT fo, const std::wstring& t, int maxw) {   // into lines no wider than maxw, by words
+        std::vector<std::wstring> lines; std::wstring cur;
+        for (size_t p = 0; p < t.size();) {
+            size_t e = t.find(L' ', p); if (e == std::wstring::npos) e = t.size();
+            const std::wstring w = t.substr(p, e - p); p = e + 1;
+            const std::wstring two = cur.empty() ? w : cur + L" " + w;
+            if (!cur.empty() && TW(fo, two) > maxw) { lines.push_back(cur); cur = w; } else cur = two;
+        }
+        if (!cur.empty()) lines.push_back(cur);
+        return lines;
+    };
     auto bar = [&](double x, double y, double w, double h, double from, double to) {   // layout units; from/to: 0..1 along it
         from = std::clamp(from, 0.0, 1.0); to = std::clamp(to, from, 1.0);
         const double fw = std::max(w * (to - from), h);   // at least a dot
@@ -2491,26 +2577,43 @@ static void DrawOverlay(Dib& out) {
                 while (pt > 10 && TW(fo, big) > K(room * f)) fo = DP(pt -= 1, FW_BOLD);
                 return fo;
             };
-            HFONT fn = DP(8, FW_MEDIUM), fu = DP(7.5, FW_NORMAL), fd = DP(7.5, FW_MEDIUM);
+            HFONT fu = DP(7.5, FW_NORMAL), fd = DP(7.5, FW_MEDIUM);
+            // The name is never cut: it wraps, on two lines at most, a little smaller if two lines at 8 pt aren't enough.
+            // What's under it moves down by the second line (s).
+            double npt = 8; std::vector<std::wstring> nl; HFONT fn = nullptr;
+            auto nameIn = [&](double room) {
+                for (npt = 8; ; npt -= 0.5) {
+                    fn = DP(npt, FW_MEDIUM); nl = wrap(fn, name, K(room * f));
+                    bool ok = nl.size() <= 2; for (auto& l : nl) ok = ok && TW(fn, l) <= K(room * f);
+                    if (ok || npt <= 6) break;
+                }
+                while (nl.size() > 2) { nl[1] += L" " + nl.back(); nl.pop_back(); }   // past ~40 letters even at 6 pt
+                for (auto& l : nl) l = Fit(fn, l, K(room * f));
+                return nl.size() > 1 ? npt * 1.45 : 0.0;
+            };
+            auto nameAt = [&](double x, double top) { for (size_t i = 0; i < nl.size(); i++) Tx(fn, nl[i], DX(x), DT(top + i * npt * 1.45, npt), TA_LEFT, 3, accent); };
             if (wide && tall) {                                              // 2x2: name and date on top, the ring, the days under it
-                Tx(fn, Fit(fn, name, K((LW - 28) * f) - TW(fu, ds) - K(8 * f)), DX(14), DT(12, 8), TA_LEFT, 3, accent);
+                const double s = nameIn(LW - 28 - TW(fu, ds) / (f * k) - 8);
+                nameAt(14, 12);
                 Tx(fu, ds, DX(LW - 14), DT(12.5, 7.5), TA_RIGHT, 1);
-                ring(LW / 2, 98, 60);
-                Tx(bigFont(30, LW - 28), big, DX(LW / 2), DY(201), TA_CENTER);
-                Tx(fu, unit, DX(LW / 2), DT(213, 7.5), TA_CENTER, 1);
+                ring(LW / 2, 98 + s, 60);
+                Tx(bigFont(30, LW - 28), big, DX(LW / 2), DY(201 + s), TA_CENTER);
+                Tx(fu, unit, DX(LW / 2), DT(213 + s, 7.5), TA_CENTER, 1);
             } else if (!wide && !tall) {                                     // 1x1: the name across the top, the ring and the days under it
-                Tx(fn, Fit(fn, name, K((LW - 28) * f)), DX(14), DT(12, 8), TA_LEFT, 3, accent);
-                ring(29, 49, 15);
-                Tx(bigFont(22, LW - 14 - 52), big, DX(52), DY(59), TA_LEFT);
-                Tx(fu, unit, DX(14), DT(72, 7.5), TA_LEFT, 1);
-                Tx(fd, Fit(fd, ds, K((LW - 28) * f)), DX(14), DT(90, 7.5), TA_LEFT);
+                const double s = nameIn(LW - 28);
+                nameAt(14, 12);
+                ring(29, 49 + s, 15);
+                Tx(bigFont(22, LW - 14 - 52), big, DX(52), DY(59 + s), TA_LEFT);
+                Tx(fu, unit, DX(14), DT(72 + s * 0.6, 7.5), TA_LEFT, 1);
+                Tx(fd, Fit(fd, ds, K((LW - 28) * f)), DX(14), DT(90 + s * 0.6, 7.5), TA_LEFT);
             } else {                                                         // 2x1 (ring beside) and 1x2 (ring above): name, days, "to go", date
                 const double y0 = tall ? 120 : 0, room = wide ? LW - 14 - 120 : LW - 28;
                 if (wide) ring(LW - 62, 60, 46); else ring(LW / 2, 66, 44);
-                Tx(fn, Fit(fn, name, K(room * f)), DX(14), DT(y0 + 12, 8), TA_LEFT, 3, accent);
-                Tx(bigFont(22, room + 4), big, DX(11), DY(y0 + 26.9 + 1.27 * 22), TA_LEFT);
-                Tx(fu, unit, DX(14), DT(y0 + 66, 7.5), TA_LEFT, 1);
-                Tx(fd, Fit(fd, ds, K(room * f)), DX(14), DT(y0 + 88, 7.5), TA_LEFT);
+                const double s = nameIn(room);
+                nameAt(14, y0 + 12);
+                Tx(bigFont(22, room + 4), big, DX(11), DY(y0 + 26.9 + 1.27 * 22 + s), TA_LEFT);
+                Tx(fu, unit, DX(14), DT(y0 + 66 + s * 0.6, 7.5), TA_LEFT, 1);
+                Tx(fd, Fit(fd, ds, K(room * f)), DX(14), DT(y0 + 88 + s * 0.6, 7.5), TA_LEFT);
             }
             break; }
         case W_MUSIC: {   // a white disc with a note, the song and the artist (Spotify)
@@ -2707,17 +2810,6 @@ static void DrawOverlay(Dib& out) {
             const auto& q = Q[(dayNo * 17) % nq];   // a stride: neighbouring days aren't neighbouring quotes
             const double LH = pl.h / f, boxW = LW - 28, top = 38, boxH = LH - top - 30;
             Tx(DP(wide || tall ? 30 : 24, FW_BOLD), L"\x201C", DX(12), DT(wide || tall ? -6 : -4, wide || tall ? 30 : 24), TA_LEFT, 3, accent);
-            auto wrap = [&](HFONT fo, const std::wstring& t, int maxw) {
-                std::vector<std::wstring> lines; std::wstring cur;
-                for (size_t p = 0; p < t.size();) {
-                    size_t e = t.find(L' ', p); if (e == std::wstring::npos) e = t.size();
-                    const std::wstring w = t.substr(p, e - p); p = e + 1;
-                    const std::wstring two = cur.empty() ? w : cur + L" " + w;
-                    if (!cur.empty() && TW(fo, two) > maxw) { lines.push_back(cur); cur = w; } else cur = two;
-                }
-                if (!cur.empty()) lines.push_back(cur);
-                return lines;
-            };
             double size = wide && tall ? 15 : wide || tall ? 11 : 8.5; std::vector<std::wstring> lines; HFONT fq = nullptr;
             for (; size >= 6; size -= 0.5) {   // the largest size at which it fits
                 fq = DP(size, FW_MEDIUM); lines = wrap(fq, q[0], K(boxW * f));
@@ -2919,15 +3011,185 @@ static void FitScreen() {
     gL.player.Fit();
 }
 static Dib* gOverlay;   // the clock and widgets as last drawn, kept only while the lock screen is up (the fade starts from it)
+
+// ---------- clock animations (LiveWall Settings: ClockAnim 1 flip, 2 draw-in), only while the lock screen is up ----------
+// Played in the overlay picture itself, over the changing digits only (the window is told just that part changed),
+// ~60 frames a second for about a second. Flip: when the minute changes, each changed digit's top half falls over
+// like a split-flap clock's and the new bottom half settles. Draw-in: when the lock screen comes up (and for the
+// digits that change), a pen traces the digits' outlines and they fill in as it lifts.
+enum { T_ANIM = 16 };
+static struct ClockAnim {
+    int kind = 0; DWORD at = 0, ms = 0;
+    RECT box{}; std::vector<RECT> cells;                               // where it plays; each animated digit's box
+    std::vector<uint32_t> o, n, b;                                     // the box: old picture, new picture, no digits
+    int hinge = 0;                                                     // flip: the fold, half-way down the digits
+    std::vector<std::vector<Gdiplus::PointF>> figs;                    // draw-in: the outlines being traced
+    std::vector<std::vector<float>> lens;                              //   their length so far at each point
+    COLORREF col = 0; float penW = 2; std::unique_ptr<Dib> ink;        //   the pen: the clock's colour, width; what it drew
+    bool depth = false;                                                //   behind the buildings, like the digits
+} gAnim;
+static std::vector<uint32_t> CutBox(const uint32_t* px, int W, const RECT& r, int y0 = 0) {   // rows of px start at y0
+    std::vector<uint32_t> v; v.reserve(size_t(r.right - r.left) * (r.bottom - r.top));
+    for (int y = r.top; y < r.bottom; y++) v.insert(v.end(), px + size_t(y - y0) * W + r.left, px + size_t(y - y0) * W + r.right);
+    return v;
+}
+static void ShowPart(Dib& d, RECT r) {   // the overlay window: only r changed
+    POINT zero{0, 0}; SIZE sz{d.w, d.h}; BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UPDATELAYEREDWINDOWINFO u{sizeof(UPDATELAYEREDWINDOWINFO), nullptr, nullptr, &sz, d.dc, &zero, 0, &bf, ULW_ALPHA, &r};
+    if (!UpdateLayeredWindowIndirect(gL.over, &u)) ShowLayer(d, 255);
+}
+static void AnimEnd() {   // the final picture back in place (not shown: the caller does that)
+    if (!gAnim.kind) return;
+    KillTimer(gL.video, T_ANIM);
+    const RECT& B = gAnim.box; const int bw = B.right - B.left;
+    if (gOverlay && gAnim.n.size() == size_t(bw) * (B.bottom - B.top))
+        for (int y = B.top; y < B.bottom; y++) memcpy(gOverlay->px + size_t(y) * gOverlay->w + B.left, &gAnim.n[size_t(y - B.top) * bw], size_t(bw) * 4);
+    gAnim = ClockAnim{};
+}
+static void AnimDraw(double t) {   // frame t (0..1) into the overlay picture
+    using namespace Gdiplus;
+    Dib& d = *gOverlay; const int W = d.w; const RECT B = gAnim.box; const int bw = B.right - B.left;
+    auto at = [&](const std::vector<uint32_t>& v, int x, int y) { return v[size_t(y - B.top) * bw + (x - B.left)]; };
+    auto dark = [](uint32_t p, int s) {   // premultiplied: darker, same coverage
+        const int k = 255 - s; return (p & 0xFF000000u) | ((p >> 16 & 255) * k / 255) << 16 | ((p >> 8 & 255) * k / 255) << 8 | (p & 255) * k / 255;
+    };
+    if (gAnim.kind == 1) {
+        for (const RECT& c : gAnim.cells) {
+            const int y0 = c.top, y1 = c.bottom, hm = std::clamp(gAnim.hinge, y0 + 1, y1 - 1);
+            const bool falling = t < 0.5;
+            double q = falling ? t / 0.5 : (t - 0.5) / 0.5;
+            q = falling ? q * q : 1 - (1 - q) * (1 - q);                  // falls faster and faster, then settles
+            const double edge = falling ? hm - (hm - y0) * (1 - q) : hm + (y1 - hm) * q;   // the flap's far edge
+            const int shade = int(120 * (falling ? q : 1 - q));           // darkest when edge-on
+            for (int y = y0; y < y1; y++) {
+                uint32_t* row = d.px + size_t(y) * W;
+                for (int x = c.left; x < c.right; x++) {
+                    uint32_t p;
+                    if (falling) {
+                        if (y >= hm) p = at(gAnim.o, x, y);                // the old bottom half, still there
+                        else if (y < edge) p = at(gAnim.n, x, y);          // the new top half, behind the falling flap
+                        else p = dark(at(gAnim.o, x, std::clamp(int(hm - (hm - y) * (hm - y0) / std::max(1.0, hm - edge)), y0, hm - 1)), shade);
+                    } else {
+                        if (y < hm) p = at(gAnim.n, x, y);
+                        else if (y < edge) p = dark(at(gAnim.n, x, std::clamp(int(hm + (y - hm) * (y1 - hm) / std::max(1.0, edge - hm)), hm, y1 - 1)), shade);
+                        else p = at(gAnim.o, x, y);
+                    }
+                    row[x] = p;
+                }
+            }
+        }
+        return;
+    }
+    // draw-in: the pen along every outline at once, then the digits filling in as it lifts
+    double r = std::min(1.0, t / 0.7); const double pen = r * r * (3 - 2 * r);
+    double a = std::clamp((t - 0.55) / 0.45, 0.0, 1.0); a = a * a * (3 - 2 * a);
+    Dib& ink = *gAnim.ink; ink.Clear();
+    {
+        Graphics g(ink.dc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.TranslateTransform(-float(B.left), -float(B.top));
+        Pen p(Color(255, 255, 255, 255), gAnim.penW); p.SetLineJoin(LineJoinRound); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+        std::vector<PointF> part;
+        for (size_t i = 0; i < gAnim.figs.size(); i++) {
+            const auto& P = gAnim.figs[i]; const auto& L = gAnim.lens[i];
+            if (P.size() < 2) continue;
+            const float upto = float(pen) * L.back(); part.clear(); part.push_back(P[0]);
+            for (size_t j = 1; j < P.size(); j++) {
+                if (L[j] <= upto) { part.push_back(P[j]); continue; }
+                const float u = (upto - L[j - 1]) / std::max(1e-3f, L[j] - L[j - 1]);
+                part.push_back(PointF(P[j - 1].X + (P[j].X - P[j - 1].X) * u, P[j - 1].Y + (P[j].Y - P[j - 1].Y) * u));
+                break;
+            }
+            if (part.size() >= 2) g.DrawLines(&p, part.data(), int(part.size()));
+        }
+    }
+    GdiFlush();
+    const bool dep = gAnim.depth && gL.depth.size() == size_t(W) * d.h;
+    const int R = GetRValue(gAnim.col), G = GetGValue(gAnim.col), Bl = GetBValue(gAnim.col);
+    for (const RECT& c : gAnim.cells)
+        for (int y = c.top; y < c.bottom; y++) {
+            uint32_t* row = d.px + size_t(y) * W;
+            for (int x = c.left; x < c.right; x++) {
+                const uint32_t pb = at(gAnim.b, x, y), pn = at(gAnim.n, x, y);
+                uint32_t p = 0;
+                for (int s = 0; s < 32; s += 8) { const int cb = pb >> s & 255, cn = pn >> s & 255; p |= uint32_t(cb + int((cn - cb) * a)) << s; }
+                int cov = ink.px[size_t(y - B.top) * bw + (x - B.left)] >> 8 & 255;
+                if (cov && dep) cov = cov * (255 - gL.depth[size_t(y) * W + x]) / 255;   // behind the buildings, like the digits
+                if (cov) Blend(p, R, G, Bl, int(cov * (1 - a)));
+                row[x] = p;
+            }
+        }
+}
+// After a redraw: animate the digits that changed since `was` (all of them on a fresh lock screen, for draw-in).
+static void AnimBegin(int kind, bool fresh, const std::vector<uint32_t>& prev, const ClockShape& was) {
+    if (!gOverlay || gClk.cells.empty() || gClk.base.empty()) return;
+    Dib& d = *gOverlay; const int W = d.w;
+    const bool same = was.digs.size() == gClk.digs.size() && was.cells.size() == gClk.cells.size();
+    if (kind == 1 && (prev.size() != size_t(W) * d.h || was.cells.empty())) return;   // a flip needs the old picture
+    std::vector<int> which;
+    for (int i = 0; i < int(gClk.digs.size()); i++) if ((kind == 2 && fresh) || !same || was.digs[i] != gClk.digs[i]) which.push_back(i);
+    if (which.empty()) return;
+    auto clampRow = [&](RECT r) { r.top = std::max<LONG>(r.top, gClk.baseY0); r.bottom = std::min<LONG>(r.bottom, gClk.baseY1); return r; };
+    std::vector<RECT> cells;
+    if (kind == 1 && !same) {   // a digit more or fewer (9:59 -> 10:00): the whole clock flips as one
+        RECT u{}; for (const ClockShape* s : {&was, (const ClockShape*)&gClk}) for (const RECT& r : s->cells) UnionRect(&u, &u, &r);
+        cells.push_back(clampRow(u));
+    } else for (int i : which) { RECT r = gClk.cells[i]; if (same) UnionRect(&r, &r, &was.cells[i]); cells.push_back(clampRow(r)); }
+    RECT box{}; for (const RECT& r : cells) UnionRect(&box, &box, &r);
+    if (IsRectEmpty(&box)) return;
+    gAnim = ClockAnim{};
+    gAnim.kind = kind; gAnim.box = box; gAnim.cells = cells;
+    gAnim.n = CutBox(d.px, W, box);
+    gAnim.b = CutBox(gClk.base.data(), W, box, gClk.baseY0);
+    if (kind == 1) { gAnim.o = CutBox(prev.data(), W, box); gAnim.hinge = gClk.top + gClk.capH / 2; gAnim.ms = 600; }
+    else {
+        for (int i : which) for (auto& fg : gClk.figs[i]) {
+            std::vector<float> L(fg.size(), 0.f);
+            for (size_t j = 1; j < fg.size(); j++) L[j] = L[j - 1] + std::hypot(fg[j].X - fg[j - 1].X, fg[j].Y - fg[j - 1].Y);
+            gAnim.figs.push_back(fg); gAnim.lens.push_back(std::move(L));
+        }
+        gAnim.col = gClk.col; gAnim.penW = std::max(1.5f, gClk.capH * 0.014f); gAnim.depth = DepthEnabled();
+        gAnim.ink.reset(new Dib(box.right - box.left, box.bottom - box.top));
+        gAnim.ms = fresh ? 1300 : 1000;
+    }
+    gAnim.at = GetTickCount();
+    AnimDraw(0);   // its first frame: the caller shows it
+    SetTimer(gL.video, T_ANIM, 15, nullptr);
+}
+static void AnimTick() {
+    if (!gAnim.kind || !gOverlay) { KillTimer(gL.video, T_ANIM); gAnim = ClockAnim{}; return; }
+    const double t = (GetTickCount() - gAnim.at) / double(gAnim.ms);
+    const RECT box = gAnim.box;
+    if (t >= 1) AnimEnd(); else AnimDraw(t);
+    ShowPart(*gOverlay, box);
+}
+
+static bool gShowAnim;   // the lock screen just came up: draw-in plays for the whole clock
 static void RenderOverlay() {
     FitScreen();
     const int w = gL.mon.right - gL.mon.left, h = gL.mon.bottom - gL.mon.top;
+    const bool fresh = gShowAnim; gShowAnim = false;
     if (!gL.shown) {   // parked all day: draw, hand it to the window, keep nothing
-        delete gOverlay; gOverlay = nullptr;
+        AnimEnd(); delete gOverlay; gOverlay = nullptr; gClk = ClockShape{};
         Dib out(w, h); DrawOverlay(out); ShowLayer(out, 255); return;
     }
-    if (!gOverlay || gOverlay->w != w || gOverlay->h != h) { delete gOverlay; gOverlay = new Dib(w, h); }
+    AnimEnd();   // a redraw during one: it ends where it was going
+    if (!gOverlay || gOverlay->w != w || gOverlay->h != h) { delete gOverlay; gOverlay = new Dib(w, h); gClk = ClockShape{}; }
+    const int anim = gL.signin || gL.fading ? 0 : int(std::min<DWORD>(UserSetting(L"ClockAnim", 0), 2));
+    if (!anim) gClk = ClockShape{};   // nothing to compare with when one is switched on
+    std::vector<uint32_t> prev; ClockShape was;
+    if (anim) {
+        if (anim == 1 && fresh && gL.preview) {   // the preview: show the flip at once, from the minute before
+            gWantClk = true; gMinuteShift = -1; DrawOverlay(*gOverlay); gMinuteShift = 0;
+        }
+        if (!gClk.cells.empty()) {
+            was.digs = gClk.digs; was.cells = gClk.cells;
+            if (anim == 1) prev.assign(gOverlay->px, gOverlay->px + size_t(w) * h);
+        }
+    }
+    gWantClk = anim != 0;
     DrawOverlay(*gOverlay);
+    gWantClk = false;
+    if (anim) AnimBegin(anim, fresh, prev, was);
+    gClk.base.clear(); gClk.base.shrink_to_fit(); gClk.figs.clear(); gClk.figs.shrink_to_fit();   // kept: the digits and their boxes
     ShowLayer(*gOverlay, 255);
 }
 // The lock curtain: our video and clock above LogonUI. Windows won't raise our video window above LogonUI's window
@@ -2943,11 +3205,12 @@ static void CurtainOrder() {
 }
 static void LockShow(bool show) {
     gL.shown = show;
-    if (!show) { delete gOverlay; gOverlay = nullptr; }
+    if (!show) { AnimEnd(); delete gOverlay; gOverlay = nullptr; gClk = ClockShape{}; }
     ShowWindow(gL.video, show ? SW_SHOWNOACTIVATE : SW_HIDE);
     ShowWindow(gL.over, show ? SW_SHOWNOACTIVATE : SW_HIDE);
     if (show) {
         CurtainOrder();
+        gShowAnim = true;   // draw-in: the clock is drawn in as the lock screen comes up
         RenderOverlay();
     }
     gL.player.Set(show && !gL.displayOff && !OnBatteryOrSaver(LockPob()));
@@ -3010,6 +3273,7 @@ static void StartFade(bool in);
 // Hand the screen to LogonUI's password box: the curtain (a frozen copy of the screen) fades out over it, the video
 // stays behind it.
 static void SignInSwap() {
+    if (gAnim.kind) { AnimEnd(); if (gOverlay) ShowLayer(*gOverlay, 255); }   // the clock as it ends, for the screen grab
     gL.swapping = false; gL.signin = true;
     Dib snap(gL.mon.right - gL.mon.left, gL.mon.bottom - gL.mon.top);
     bool fade = false;   // frozen copy of the screen as it is (video + clock): swapping it in looks like no change
@@ -3071,6 +3335,7 @@ static LRESULT CALLBACK LockProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DISPLAYCHANGE: if (h == gL.video && IsWindowVisible(gL.over) && !gL.fading && !gL.signin) RenderOverlay(); return 0;
     case WM_PAINT: if (h == gL.video) gL.player.Paint(h); else { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); } return 0;
     case WM_TIMER:
+        if (w == T_ANIM) { AnimTick(); return 0; }
         if (w == T_SWAP) {   // waiting for LogonUI's password screen (key pressed on the curtain)
             HWND logon = FindWindowW(L"LogonUI Logon Window", nullptr); std::vector<uint8_t> cur;
             DWORD el = GetTickCount() - gL.swapStart;
@@ -3745,6 +4010,25 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         Gdiplus::GetImageEncoders(n, sz, ici); for (UINT i = 0; i < n; i++) if (!wcscmp(ici[i].MimeType, L"image/png")) png = ici[i].Clsid;
         rc = res.Save(argv[3], &png, nullptr);
         if (rc) Log(L"render: save status %d, bg status %d", rc, bg.GetLastStatus());
+        if (const char* af = getenv("LW_ANIMFRAMES")) {   // tests: the clock animation (1 flip, 2 draw-in) as 7 frames, <out>-0.png ..
+            const int kind = atoi(af) == 1 ? 1 : 2;
+            gL.shown = true; gOverlay = new Dib(out.w, out.h);
+            std::vector<uint32_t> prev; ClockShape was;
+            gWantClk = true;
+            if (kind == 1) {   // from the minute before
+                gMinuteShift = -1; DrawOverlay(*gOverlay); gMinuteShift = 0;
+                prev.assign(gOverlay->px, gOverlay->px + size_t(out.w) * out.h); was.digs = gClk.digs; was.cells = gClk.cells;
+            }
+            DrawOverlay(*gOverlay); gWantClk = false;
+            AnimBegin(kind, kind == 2, prev, was);
+            for (int i = 0; i <= 6; i++) {
+                if (gAnim.kind) AnimDraw(i / 6.0);
+                Gdiplus::Bitmap fo(out.w, out.h, out.w * 4, PixelFormat32bppPARGB, (BYTE*)gOverlay->px), fr(out.w, out.h, PixelFormat32bppARGB);
+                { Gdiplus::Graphics g(&fr); g.DrawImage(&bg, 0, 0, out.w, out.h); g.DrawImage(&fo, 0, 0, out.w, out.h); }
+                std::wstring p = argv[3]; p = p.substr(0, p.size() - 4) + L"-" + std::to_wstring(i) + L".png";
+                fr.Save(p.c_str(), &png, nullptr);
+            }
+        }
     } else if (a1 == L"--mask" && argc >= 4) {   // diagnostics: livewall --mask <video> <mask.png> [preview.png]
         rc = MakeDepthMask(argv[2], argv[3], argc > 4 ? argv[4] : L"") ? 0 : 1;
     } else if (a1 == L"--frame" && argc >= 4) {   // diagnostics: livewall --frame <video> <out.jpg>

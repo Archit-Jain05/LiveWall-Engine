@@ -121,6 +121,10 @@ public partial class MainWindow : Window
         Greeting.IsChecked = Settings.Dw("Greeting", 1) != 0;
         if (!GreetingName.IsKeyboardFocused) GreetingName.Text = Settings.Str("GreetingName");
         GreetingSize.SelectedIndex = Math.Clamp(Settings.Dw("GreetingSize", 1), 0, 3);
+        ClockFont.ItemsSource ??= InstalledFonts.Value; GreetingFont.ItemsSource ??= InstalledFonts.Value;
+        ClockFont.SelectedItem = FontChoiceFor(Settings.Str("ClockFont"));
+        GreetingFont.SelectedItem = FontChoiceFor(Settings.Str("GreetingFont"));
+        ClockAnim.SelectedIndex = Math.Clamp(Settings.Dw("ClockAnim", 0), 0, 2);
         if (!GitHubUser.IsKeyboardFocused) GitHubUser.Text = Settings.Str("GitHubUser");
         if (!HomelabUrl.IsKeyboardFocused) HomelabUrl.Text = Settings.Str("HomelabUrl");
         if (!HomelabKey.IsKeyboardFocused && HomelabKey.Password != Settings.Str("HomelabKey")) HomelabKey.Password = Settings.Str("HomelabKey");
@@ -210,7 +214,9 @@ public partial class MainWindow : Window
     {
         string video = Settings.Str("LockVideo", Settings.Str("Video"));
         string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        Settings.RunLiveWall($"--lockscreen \"{video}\" 0 \"{profile}\" - --preview");
+        var psi = new ProcessStartInfo(Settings.ExePath, $"--lockscreen \"{video}\" 0 \"{profile}\" - --preview") { UseShellExecute = false };
+        foreach (var (k, v) in Settings.PreviewEnvironment()) psi.Environment[k] = v;   // unsaved changes show in it too
+        try { Process.Start(psi)?.Dispose(); } catch { }
     }
 
     async void Service_Click(object sender, RoutedEventArgs e)
@@ -403,6 +409,34 @@ public partial class MainWindow : Window
     }
 
     void SaveWidgets() { Widget.Save(widgets); SyncPictureShape(); RequestPreview(); }
+
+    // ---------------- fonts (the clock's, the greeting's) and the clock's animation ----------------
+    public record FontChoice(string Name, string Label)
+    {
+        public FontFamily Family => new(Name.Length > 0 ? Name : "Segoe UI");   // each shown in itself
+        public override string ToString() => Label;
+    }
+    static readonly Lazy<FontChoice[]> InstalledFonts = new(() =>
+    {
+        using var fc = new System.Drawing.Text.InstalledFontCollection();   // every font Windows has, this user's own too
+        return fc.Families.Select(f => f.Name).Where(n => n.Length > 0 && n[0] != '@').Distinct()
+                 .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)
+                 .Select(n => new FontChoice(n, n)).Prepend(new FontChoice("", "Default")).ToArray();
+    });
+    static FontChoice FontChoiceFor(string name) => InstalledFonts.Value.FirstOrDefault(f => f.Name == name) ?? InstalledFonts.Value[0];
+    void ClockFont_SelectionChanged(object sender, SelectionChangedEventArgs e) => SaveFont(ClockFont, "ClockFont");
+    void GreetingFont_SelectionChanged(object sender, SelectionChangedEventArgs e) => SaveFont(GreetingFont, "GreetingFont");
+    void SaveFont(ComboBox box, string setting)
+    {
+        if (loading || box.SelectedItem is not FontChoice f) return;
+        if (f.Name.Length == 0) Settings.Delete(setting); else Settings.SetStr(setting, f.Name);
+        RequestPreview(); RenderThumbs();
+    }
+    void ClockAnim_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (loading || ClockAnim.SelectedIndex < 0) return;
+        Settings.SetDw("ClockAnim", ClockAnim.SelectedIndex);   // a still preview can't show it: "Try it" can
+    }
 
     void AnalogFace_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
