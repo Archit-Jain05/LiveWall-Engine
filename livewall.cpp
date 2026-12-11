@@ -2558,62 +2558,93 @@ static void DrawOverlay(Dib& out) {
                 }
             }
             break; }
-        case W_COUNTDOWN: {   // the user's event: its icon in a ring that fills from the day it was set to the day, the days
-                              // left large, the date. 1x1: the ring small beside the name; 2x1: large beside the text; 1x2, 2x2: above
+        case W_COUNTDOWN: {   // A calm, modern card: the event's icon in a soft circle of its colour, the days in large
+                              // type with a small unit, the name under them (wrapped, never cut). 2x1 puts the days on the
+                              // right; 1x2 adds the date and a slim progress bar; 2x2 the date and a thin ring round the days.
+                              // Progress: how much of the wait has passed since the date was set.
+            const double LH = pl.h / f;
             const long long n = cd.days < 0 ? -cd.days : cd.days;
             const std::wstring big = cd.days == 0 ? std::wstring(L"Today") : std::to_wstring(n);
-            const std::wstring unit = cd.days == 0 ? std::wstring(L"It's the day") : std::wstring(n == 1 ? L"day" : L"days") + (cd.days > 0 ? L" to go" : L" ago");
+            const std::wstring unit = cd.days == 0 ? std::wstring() : std::wstring(n == 1 ? L"day" : L"days") + (cd.days < 0 ? L" ago" : L"");
             wchar_t ds[64] = L"";
-            GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &cd.when, cd.when.wYear == st.wYear ? L"ddd, d MMM" : L"ddd, d MMM yyyy", ds, 64, nullptr);
+            GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &cd.when, cd.when.wYear == st.wYear ? L"d MMM" : L"d MMM yyyy", ds, 64, nullptr);
             const std::wstring name = cd.name.empty() ? std::wstring(L"Countdown") : cd.name;
-            auto ring = [&](double x, double y, double r) {   // Pulse units
-                const float sw = float(std::max(3.5, r * 0.16) * f * k);
-                tracks.push_back({DX(x), DY(y), K(r * f), sw});
-                if (cd.pct >= 0) arc(accent, DX(x), DY(y), K(r * f), sw, cd.pct);
-                Tx(DP(r * 0.62, FW_NORMAL, ICO), std::wstring(1, cd.glyph), DX(x), DY(y), BOX);
+            auto cap = [](double pt) { return pt * 4.0 / 3.0 * 0.70; };   // the height of a font's digits, Pulse units
+            auto px2u = [&](int px) { return px / (f * k); };              // pixels -> Pulse units
+            auto chip = [&](double x, double y, double r) {                // the icon in a faint circle of the widget's colour
+                const int cx = DX(x), cy = DY(y), rr = K(r * f);
+                add(accent, 60, [=](Graphics& g) { SolidBrush b(Color(255, 255, 255, 255)); g.FillEllipse(&b, cx - rr, cy - rr, 2 * rr, 2 * rr); });
+                Tx(DP(r * 0.9, FW_NORMAL, ICO), std::wstring(1, cd.glyph), cx, cy, BOX, 3, accent);
             };
-            auto bigFont = [&](double pt, double room) {   // the number (or "Today") as large as pt, smaller if it needs to be
-                HFONT fo = DP(pt, FW_BOLD);
-                while (pt > 10 && TW(fo, big) > K(room * f)) fo = DP(pt -= 1, FW_BOLD);
-                return fo;
+            HFONT fdate = DP(7.5, FW_MEDIUM);
+            // The days: the number as large as pt (smaller if it must be, to fit room) and the unit, either beside it on
+            // its baseline or under it.
+            HFONT fb = nullptr, fu = nullptr;
+            auto daysFonts = [&](double pt, double room, bool under) {
+                fu = DP(under ? 9 : std::max(8.0, pt * 0.3), FW_MEDIUM);
+                const double uw = unit.empty() || under ? 0 : px2u(TW(fu, unit)) + 4;
+                for (fb = DP(pt, FW_BOLD); pt > 12 && px2u(TW(fb, big)) > room - uw; ) fb = DP(pt -= 1, FW_BOLD);
+                return pt;
             };
-            HFONT fu = DP(7.5, FW_NORMAL), fd = DP(7.5, FW_MEDIUM);
-            // The name is never cut: it wraps, on two lines at most, a little smaller if two lines at 8 pt aren't enough.
-            // What's under it moves down by the second line (s).
-            double npt = 8; std::vector<std::wstring> nl; HFONT fn = nullptr;
-            auto nameIn = [&](double room) {
-                for (npt = 8; ; npt -= 0.5) {
+            // The name: two lines at most, a little smaller if two lines aren't enough; its last line on lastBase.
+            double npt = 9; std::vector<std::wstring> nl; HFONT fn = nullptr;
+            auto nameFit = [&](double pt0, double room) {
+                for (npt = pt0; ; npt -= 0.5) {
                     fn = DP(npt, FW_MEDIUM); nl = wrap(fn, name, K(room * f));
                     bool ok = nl.size() <= 2; for (auto& l : nl) ok = ok && TW(fn, l) <= K(room * f);
                     if (ok || npt <= 6) break;
                 }
                 while (nl.size() > 2) { nl[1] += L" " + nl.back(); nl.pop_back(); }   // past ~40 letters even at 6 pt
                 for (auto& l : nl) l = Fit(fn, l, K(room * f));
-                return nl.size() > 1 ? npt * 1.45 : 0.0;
             };
-            auto nameAt = [&](double x, double top) { for (size_t i = 0; i < nl.size(); i++) Tx(fn, nl[i], DX(x), DT(top + i * npt * 1.45, npt), TA_LEFT, 3, accent); };
-            if (wide && tall) {                                              // 2x2: name and date on top, the ring, the days under it
-                const double s = nameIn(LW - 28 - TW(fu, ds) / (f * k) - 8);
-                nameAt(14, 12);
-                Tx(fu, ds, DX(LW - 14), DT(12.5, 7.5), TA_RIGHT, 1);
-                ring(LW / 2, 98 + s, 60);
-                Tx(bigFont(30, LW - 28), big, DX(LW / 2), DY(201 + s), TA_CENTER);
-                Tx(fu, unit, DX(LW / 2), DT(213 + s, 7.5), TA_CENTER, 1);
-            } else if (!wide && !tall) {                                     // 1x1: the name across the top, the ring and the days under it
-                const double s = nameIn(LW - 28);
-                nameAt(14, 12);
-                ring(29, 49 + s, 15);
-                Tx(bigFont(22, LW - 14 - 52), big, DX(52), DY(59 + s), TA_LEFT);
-                Tx(fu, unit, DX(14), DT(72 + s * 0.6, 7.5), TA_LEFT, 1);
-                Tx(fd, Fit(fd, ds, K((LW - 28) * f)), DX(14), DT(90 + s * 0.6, 7.5), TA_LEFT);
-            } else {                                                         // 2x1 (ring beside) and 1x2 (ring above): name, days, "to go", date
-                const double y0 = tall ? 120 : 0, room = wide ? LW - 14 - 120 : LW - 28;
-                if (wide) ring(LW - 62, 60, 46); else ring(LW / 2, 66, 44);
-                const double s = nameIn(room);
-                nameAt(14, y0 + 12);
-                Tx(bigFont(22, room + 4), big, DX(11), DY(y0 + 26.9 + 1.27 * 22 + s), TA_LEFT);
-                Tx(fu, unit, DX(14), DT(y0 + 66 + s * 0.6, 7.5), TA_LEFT, 1);
-                Tx(fd, Fit(fd, ds, K(room * f)), DX(14), DT(y0 + 88 + s * 0.6, 7.5), TA_LEFT);
+            auto nameUp = [&](double x, double lastBase, UINT al) {   // returns the top of its first line
+                const double h = npt * 1.4;
+                for (size_t i = 0; i < nl.size(); i++) Tx(fn, nl[i], DX(x), DY(lastBase - (nl.size() - 1 - i) * h), al);
+                return lastBase - (nl.size() - 1) * h - cap(npt);
+            };
+            if (!wide && !tall) {                                            // 1x1: icon; the days; the name
+                chip(24, 24, 10);
+                nameFit(8.5, LW - 28);
+                const double top = nameUp(14, LH - 14, TA_LEFT);
+                daysFonts(34, LW - 26, false);
+                const double base = top - 11;
+                Tx(fb, big, DX(12), DY(base), TA_LEFT);
+                if (!unit.empty()) Tx(fu, unit, DX(12) + TW(fb, big) + K(4 * f), DY(base), TA_LEFT, 1);
+            } else if (wide && !tall) {                                      // 2x1: icon, name and date on the left; the days on the right
+                chip(24, 24, 10);
+                daysFonts(44, 120, true);
+                const int nx = DX(LW - 14);
+                Tx(fb, big, nx, DY(70), TA_RIGHT);
+                if (!unit.empty()) Tx(fu, unit, nx, DY(91), TA_RIGHT, 1);
+                Tx(fdate, ds, DX(14), DY(LH - 14), TA_LEFT, 1);
+                nameFit(9.5, px2u(nx - TW(fb, big) - DX(14)) - 16);
+                nameUp(14, LH - 28, TA_LEFT);
+            } else if (tall && !wide) {                                      // 1x2: icon and date; the days, the progress; the name
+                chip(24, 24, 10);
+                Tx(fdate, ds, DX(LW - 14), DM(24, 7.5), TA_RIGHT, 1);
+                daysFonts(48, LW - 26, true);
+                Tx(fb, big, DX(12), DY(132), TA_LEFT);
+                if (!unit.empty()) Tx(fu, unit, DX(14), DY(152), TA_LEFT, 1);
+                const double bx = 14, by = 168, bw = LW - 28, bh = 3.5;      // the progress: a slim pill
+                barTrack.push_back(RectF(float(DX(bx)), float(DY(by)), float(K(bw * f)), float(std::max(1, K(bh * f)))));
+                if (cd.pct > 0) {
+                    const float y = float(DY(by + bh / 2)), x0 = float(DX(bx + bh / 2)), x1 = float(DX(bx + bh / 2 + (bw - bh) * cd.pct / 100)), w = float(std::max(1.0, bh * f * k));
+                    add(accent, 255, [=](Graphics& g) { Pen p(Color(255, 255, 255, 255), w); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound); g.DrawLine(&p, x0, y, std::max(x1, x0 + 0.1f), y); });
+                }
+                nameFit(9.5, LW - 28);
+                nameUp(14, LH - 14, TA_LEFT);
+            } else {                                                         // 2x2: icon and date; the days in a thin ring; the name
+                chip(24, 24, 11);
+                Tx(fdate, ds, DX(LW - 14), DM(24, 7.5), TA_RIGHT, 1);
+                const double cx = LW / 2, cy = 114, r = 64; const float sw = float(5 * f * k);
+                tracks.push_back({DX(cx), DY(cy), K(r * f), sw});
+                if (cd.pct >= 0) arc(accent, DX(cx), DY(cy), K(r * f), sw, cd.pct);
+                const double pt = daysFonts(40, 2 * r - 34, true);
+                const double nb = cy + cap(pt) / 2 - (unit.empty() ? 0 : 8);   // centred in the ring, a little up when the unit goes under
+                Tx(fb, big, DX(cx), DY(nb), TA_CENTER);
+                if (!unit.empty()) Tx(fu, unit, DX(cx), DY(nb + 19), TA_CENTER, 1);
+                nameFit(10, LW - 40);
+                nameUp(cx, LH - 16, TA_CENTER);
             }
             break; }
         case W_MUSIC: {   // a white disc with a note, the song and the artist (Spotify)
